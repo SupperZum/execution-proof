@@ -7,7 +7,7 @@ use crate::{
     gcp_schema::{GcpEvidencePackV2, GcpTrustConfigV2},
     gcp_worker_protocol::{GcpHardwareRequest, GcpHardwareResponse, GcpHardwareStatus},
     graph::Objects,
-    hex,
+    hex, require,
     schema::{EvidencePack, ObjectKind},
     VerificationError, VerificationVerdict,
 };
@@ -22,12 +22,9 @@ use execution_proof_contract::{
     gcp_execution_quote::{report_data, GcpQuoteChallenge},
     gcp_policy_receipt::{verify_policy_aggregate, GcpAggregateExpectations},
     gcp_profile::verify_gcp_qualification_historical,
-    verify_launch_grant_historical, GrantExpectations, ValidityWindow,
+    ValidityWindow,
 };
-use execution_proof_handoff::rootfs_custody::{
-    AdmissionBundle, CustodyAnnouncement, PCommit, PreparationProvenance, PreparationRecord,
-    ValidatedReceipt, MAX_PROVENANCE_BYTES,
-};
+use execution_proof_handoff::rootfs_custody::{AdmissionBundle, MAX_PROVENANCE_BYTES};
 
 pub struct ValidatedGcpGraph {
     record: ExecutionRecord,
@@ -39,13 +36,6 @@ fn signed_error(_: execution_proof_contract::Error) -> VerificationError {
 }
 fn custody_error(_: execution_proof_handoff::rootfs_custody::CustodyError) -> VerificationError {
     VerificationError::Invalid("gcp_custody_object_rejected")
-}
-fn require(equal: bool, reason: &'static str) -> Result<(), VerificationError> {
-    if equal {
-        Ok(())
-    } else {
-        Err(VerificationError::Invalid(reason))
-    }
 }
 fn contained(inner: &ValidityWindow, outer: &ValidityWindow) -> bool {
     inner.not_before >= outer.not_before && inner.expires <= outer.expires
@@ -66,19 +56,10 @@ pub fn verify_gcp_graph(
     let pack: EvidencePack = pack.execution;
     let admission =
         AdmissionBundle::decode(&pack.admission, MAX_PROVENANCE_BYTES).map_err(custody_error)?;
-    let grant = verify_launch_grant_historical(
-        &admission.grant,
-        &GrantExpectations {
-            authority_public_key: trust.grant.authority_public_key,
-            audience: trust.grant.audience.clone(),
-            authority: trust.grant.authority.clone(),
-            tenant: trust.grant.tenant.clone(),
-            profile_sha384: trust.grant.profile_sha384.clone(),
-            launch_policy_sha384: trust.grant.launch_policy_sha384.clone(),
-            image_policy_sha384: trust.grant.image_policy_sha384.clone(),
-        },
-    )
-    .map_err(signed_error)?;
+    let grant = trust
+        .grant
+        .verify_historical(&admission.grant)
+        .map_err(signed_error)?;
     verify_challenge_signature(
         &boot.signed_challenge,
         &trust.grant.authority_public_key,
@@ -163,75 +144,13 @@ pub fn verify_gcp_graph(
     )
     .map_err(signed_error)?;
     let record = ExecutionRecord::decode(&pack.record).map_err(signed_error)?;
-    let preparation = PreparationRecord::decode(&pack.preparation, MAX_PROVENANCE_BYTES)
-        .map_err(custody_error)?;
-    let provenance = PreparationProvenance::decode(&pack.provenance, MAX_PROVENANCE_BYTES)
-        .map_err(custody_error)?;
-    let announcement =
-        CustodyAnnouncement::decode(&pack.announcement, i64::MAX as u64, MAX_PROVENANCE_BYTES)
-            .map_err(custody_error)?;
-    let receipt = ValidatedReceipt::decode(&pack.validated_receipt).map_err(custody_error)?;
-    PCommit {
-        record: preparation.clone(),
-        record_sha384: preparation.sha384().map_err(custody_error)?,
-    }
-    .validate_for(&announcement, &receipt)
-    .map_err(custody_error)?;
-    provenance
-        .validate_for(&announcement)
-        .map_err(custody_error)?;
-    require(record.grant_sha384 == grant.grant_digest(), "record_grant")?;
-    require(
-        record.admission_context_sha384 == accepted.context_digest(),
-        "record_context",
-    )?;
-    require(
-        record.preparation_record_sha384 == hex(&preparation.sha384().map_err(custody_error)?),
-        "record_preparation",
-    )?;
-    require(
-        record.admission_context_sha384 == preparation.context_sha384
-            && record.admission_context_sha384 == provenance.context_sha384,
-        "preparation_context",
-    )?;
-    require(
-        preparation.provenance_sha384
-            == hex(&provenance
-                .sha384(MAX_PROVENANCE_BYTES)
-                .map_err(custody_error)?),
-        "preparation_provenance",
-    )?;
-    require(
-        record.image_sha384 == preparation.image_sha384
-            && record.image_sha384 == provenance.builder.image_sha384,
-        "image_binding",
-    )?;
-    require(
-        record.executable_sha384 == preparation.executable_sha384,
-        "executable_binding",
-    )?;
-    require(
-        record.candidate_spec_sha384 == preparation.candidate_spec_sha384
-            && record.candidate_spec_sha384 == provenance.candidate_spec_sha384
-            && record.candidate_spec_sha384 == grant.binding().effective_launch_sha384,
-        "candidate_binding",
-    )?;
-    require(
-        record.startup_binding_sha384 == preparation.startup_binding_sha384
-            && record.mount_id == preparation.mount_id,
-        "startup_mount_binding",
-    )?;
-    require(
-        provenance.manifest_sha256 == grant.binding().selected_manifest_sha256,
-        "manifest_binding",
-    )?;
-    require(
-        provenance.signature.policy_sha384 == grant.binding().image_policy_sha384,
-        "image_policy_binding",
-    )?;
-    require(
-        provenance.credential_delivery_sha384 == credential.receipt_sha384(),
-        "credential_binding",
+    let provenance = crate::custody::verify_prepared_execution(
+        &pack,
+        &record,
+        &grant,
+        &accepted,
+        credential.receipt_sha384(),
+        custody_error,
     )?;
     let quote = GcpExecutionEnvelope::decode(&pack.quote).map_err(signed_error)?;
     require(

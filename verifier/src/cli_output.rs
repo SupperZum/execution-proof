@@ -51,13 +51,17 @@ pub fn watchdog(line: &'static [u8]) {
 }
 
 pub fn finish(verdict: VerificationVerdict) -> ! {
-    let mut line = serde_json::to_vec(&verdict).unwrap_or_else(|_| std::process::exit(3));
-    line.push(b'\n');
     let status = match verdict.status() {
         "verified_exec" => 0,
         "invalid" => 1,
         _ => 2,
     };
+    finish_json(&verdict, status)
+}
+
+pub fn finish_json(value: &impl serde::Serialize, status: i32) -> ! {
+    let mut line = serde_json::to_vec(value).unwrap_or_else(|_| std::process::exit(3));
+    line.push(b'\n');
     if PUBLISHING.swap(true, Ordering::AcqRel) {
         // A watchdog on another thread owns publication and process exit.
         loop {

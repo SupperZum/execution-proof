@@ -2,7 +2,10 @@
 
 use crate::{hex_field, identifier, VerificationError};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use execution_proof_contract::policy_receipt::LaunchPolicyAggregateV1;
+use execution_proof_contract::{
+    policy_receipt::LaunchPolicyAggregateV1, verify_launch_grant_historical, GrantExpectations,
+    VerifiedLaunchGrant,
+};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use std::fmt;
 
@@ -209,6 +212,26 @@ pub struct GrantTrust {
     pub profile_sha384: String,
     pub launch_policy_sha384: String,
     pub image_policy_sha384: String,
+}
+
+impl GrantTrust {
+    pub(crate) fn verify_historical(
+        &self,
+        signed_grant: &[u8],
+    ) -> Result<VerifiedLaunchGrant, execution_proof_contract::Error> {
+        verify_launch_grant_historical(
+            signed_grant,
+            &GrantExpectations {
+                authority_public_key: self.authority_public_key,
+                audience: self.audience.clone(),
+                authority: self.authority.clone(),
+                tenant: self.tenant.clone(),
+                profile_sha384: self.profile_sha384.clone(),
+                launch_policy_sha384: self.launch_policy_sha384.clone(),
+                image_policy_sha384: self.image_policy_sha384.clone(),
+            },
+        )
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

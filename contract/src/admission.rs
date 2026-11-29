@@ -16,6 +16,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 pub mod gcp;
+pub mod snp;
 
 pub const ADMISSION_VERSION: u16 = 1;
 pub const ADMISSION_PURPOSE: &str = "qlad.execution-proof.preparation-admission.v1";

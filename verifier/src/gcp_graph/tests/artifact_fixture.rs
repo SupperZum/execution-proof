@@ -86,6 +86,8 @@ fn config(roots: [[u8; 32]; 3], launchhash: String, imagehash: String) -> Closed
         custody_transport: "private-unix-seqpacket".into(),
         host_transport: "vsock".into(),
         management_relay: None,
+        snp_role_policy_sha384: None,
+        snp_encrypted_rootfs: false,
         generic_attestation_rpc_enabled: false,
         limits: ClosedBootLimitsV1 {
             pending_records: 4,

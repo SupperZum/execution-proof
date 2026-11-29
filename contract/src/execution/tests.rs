@@ -1,6 +1,6 @@
 use super::*;
 
-fn fixture() -> ExecutionRecord {
+pub(crate) fn fixture() -> ExecutionRecord {
     ExecutionRecord {
         version: EXECUTION_RECORD_VERSION,
         purpose: EXECUTION_RECORD_PURPOSE.into(),

@@ -155,7 +155,7 @@ impl GuestAdmissionGate {
         {
             return Err(ReceiverEnrollmentError::Conflict);
         }
-        let gate_nonce = decode_hex::<32>(&self.expected.guest_nonce)?;
+        let gate_nonce = decode_hex::<32>(self.challenge_nonce())?;
         if gate_nonce == [0; 32] {
             return Err(ReceiverEnrollmentError::InvalidFrame);
         }
@@ -183,12 +183,29 @@ impl ReceiverAdmissionVerifier {
         // Validate every independent root/expectation using the normal factory.
         // Only this private authenticated enrollment path substitutes its nonce;
         // the resulting gate is never exposed as a preparation gate.
-        let mut gate =
+        let gate =
             GuestAdmissionGate::new(configuration).map_err(ReceiverEnrollmentError::Admission)?;
+        Self::enroll(gate, enrollment)
+    }
+
+    #[cfg(feature = "gcp-startup")]
+    pub fn new_snp(
+        configuration: super::snp::SnpGuestAdmissionConfig,
+        enrollment: PendingReceiverEnrollment,
+    ) -> Result<Self, ReceiverEnrollmentError> {
+        let gate = GuestAdmissionGate::new_snp(configuration)
+            .map_err(ReceiverEnrollmentError::Admission)?;
+        Self::enroll(gate, enrollment)
+    }
+
+    fn enroll(
+        mut gate: GuestAdmissionGate,
+        enrollment: PendingReceiverEnrollment,
+    ) -> Result<Self, ReceiverEnrollmentError> {
         if decode_hex::<48>(&gate.expected_grant_digest)? != enrollment.grant_sha384 {
             return Err(ReceiverEnrollmentError::GrantMismatch);
         }
-        gate.expected.guest_nonce = hex(&enrollment.gate_nonce);
+        gate.set_enrolled_nonce(&enrollment.gate_nonce);
         Ok(Self {
             gate,
             startup_binding: enrollment.startup_binding,
@@ -240,6 +257,13 @@ impl VerifiedReceiverAdmission {
     }
     pub fn startup_binding_sha384(&self) -> &[u8; 48] {
         &self.startup_binding
+    }
+    pub fn snp_authorization(
+        &self,
+    ) -> Option<
+        &execution_proof_contract::Signed<execution_proof_contract::admission::snp::Authorization>,
+    > {
+        self.context.snp_authorization.as_ref()
     }
 }
 

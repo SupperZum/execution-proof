@@ -1,11 +1,13 @@
 //! Independent verification of a flat, local execution evidence graph.
 //! Trust inputs and the pinned TDX worker are selected outside the submitted pack.
 
+mod custody;
 pub mod gcp_boot_evidence;
 pub mod gcp_bootstrap_history;
 pub mod gcp_graph;
 pub mod gcp_pregrant_protocol;
 pub mod gcp_schema;
+pub mod gcp_snp;
 pub mod gcp_tdx_policy;
 pub mod gcp_worker_protocol;
 mod graph;
@@ -89,6 +91,14 @@ impl VerificationVerdict {
     #[cfg(feature = "gcp-journal")]
     pub fn event_binding(&self) -> Option<(&str, &str)> {
         Some((self.event_id.as_deref()?, self.record_sha384.as_deref()?))
+    }
+}
+
+pub(crate) fn require(equal: bool, reason: &'static str) -> Result<(), VerificationError> {
+    if equal {
+        Ok(())
+    } else {
+        Err(VerificationError::Invalid(reason))
     }
 }
 

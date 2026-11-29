@@ -30,11 +30,15 @@ use execution_proof_contract::{
     },
     gcp_session::GcpLaunchEvidenceV2,
     policy_receipt::{PolicyCommitments, ResourcePolicyRequest},
-    LaunchBinding, LaunchGrant, Signed, ValidityWindow, GRANT_PURPOSE,
+    verify_launch_grant_historical, GrantExpectations, LaunchBinding, LaunchGrant, Signed,
+    ValidityWindow, GRANT_PURPOSE,
 };
 use execution_proof_handoff::{
     admission::gcp::{GcpGuestAdmissionConfig, GcpGuestAdmissionGate},
-    rootfs_custody::{BuilderProvenance, LayerProvenance, SignatureProvenance},
+    rootfs_custody::{
+        BuilderProvenance, CustodyAnnouncement, LayerProvenance, PreparationProvenance,
+        PreparationRecord, SignatureProvenance, ValidatedReceipt,
+    },
     rootfs_offer::{BackingDescriptor, RootfsOfferDraft},
 };
 use ring::{

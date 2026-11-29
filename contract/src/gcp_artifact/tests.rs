@@ -83,6 +83,8 @@ fn config() -> ClosedBootConfigV1 {
         custody_transport: "private-unix-seqpacket".into(),
         host_transport: "vsock".into(),
         management_relay: None,
+        snp_role_policy_sha384: None,
+        snp_encrypted_rootfs: false,
         generic_attestation_rpc_enabled: false,
         limits: ClosedBootLimitsV1 {
             pending_records: 4,
@@ -480,6 +482,40 @@ fn core_paths_kinds_and_size_budgets_are_closed() {
     bind(&mut f);
     assert!(verify(&f).is_err());
 }
+#[test]
+fn snp_encrypted_inventory_forbids_bundled_workload_files() {
+    let f = fixture();
+    let mut c = ClosedBootConfigV1::decode(&f.c).unwrap();
+    let mut d = ProducerCoreV1::decode(&f.d).unwrap();
+    c.snp_encrypted_rootfs = true;
+    assert!(c.validate().is_err());
+    let policy = ProducerLeafV1 {
+        path: SNP_ROLE_POLICY_PATH.into(),
+        kind: ProducerLeafKind::Data,
+        sha384: "a1".repeat(48),
+        size_bytes: 256,
+    };
+    c.snp_role_policy_sha384 = Some(policy.sha384.clone());
+    d.leaves.push(policy.clone());
+    assert!(c.validate().is_ok());
+    assert!(d.check_config(&c).is_err());
+    d.leaves.push(ProducerLeafV1 {
+        path: SNP_PREPARATION_CONFIG_PATH.into(),
+        ..policy.clone()
+    });
+    assert!(d.check_config(&c).is_ok());
+    for path in [SNP_ROOTFS_PATH, SNP_WORKLOAD_MANIFEST_PATH] {
+        let mut d = d.clone();
+        d.leaves.push(ProducerLeafV1 {
+            path: path.into(),
+            ..policy.clone()
+        });
+        assert!(d.check_config(&c).is_err());
+    }
+    c.snp_encrypted_rootfs = false;
+    assert!(d.check_config(&c).is_err());
+}
+
 #[test]
 fn oversized_wire_inputs_and_unknown_platform_domains_are_rejected() {
     let f = fixture();

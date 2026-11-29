@@ -1,30 +1,5 @@
 use super::*;
-use crate::execution::*;
-
-fn record() -> ExecutionRecord {
-    ExecutionRecord {
-        version: EXECUTION_RECORD_VERSION,
-        purpose: EXECUTION_RECORD_PURPOSE.into(),
-        profile: EXECUTION_RECORD_PROFILE.into(),
-        claim: EXECUTION_RECORD_CLAIM.into(),
-        event_id: "10".repeat(32),
-        grant_sha384: "11".repeat(48),
-        admission_context_sha384: "22".repeat(48),
-        preparation_record_sha384: "33".repeat(48),
-        startup_binding_sha384: "44".repeat(48),
-        candidate_spec_sha384: "55".repeat(48),
-        final_spec_sha384: "66".repeat(48),
-        image_sha384: "77".repeat(48),
-        executable_sha384: "88".repeat(48),
-        mount_id: 42,
-        task: ExecutionTask {
-            container_id: "container.1".into(),
-            generation: 7,
-            pid: 1234,
-            process_start_time_ticks: 5678,
-        },
-    }
-}
+use crate::execution::test_record as record;
 
 fn challenge(record: &ExecutionRecord) -> QuoteChallenge {
     QuoteChallenge::new("verifier.test".into(), [7; 32], record, [8; 48], [9; 48]).unwrap()

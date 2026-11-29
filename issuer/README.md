@@ -80,3 +80,16 @@ status can return the already committed authorization without renewing it.
 
 Tests use software operator keys to exercise the real CLI and storage. They do
 not prove a hardware-authorized launch or qualify a deployed producer.
+
+## GCP SNP hardware appraisal
+
+Build `gcp-authority` with the `gcp` feature. The operator selects one Compute identity, its Shielded signing certificate, qualified boot measurements, AMD collateral, tenant and authority keys, and a pinned Trustee worker built with `gcp-snp-verifier`. The [configuration](src/gcp_snp.rs) contains the [trust snapshot](../contract/src/gcp_snp/session.rs), worker path, worker SHA-384, capacity and challenge TTL in seconds. The signer is an owner-only Ed25519 PKCS#8 file. Use a dedicated SQLite file per configuration.
+
+```sh
+gcp-authority snp-init config.json authority.pk8 state.sqlite
+gcp-authority snp-request config.json authority.pk8 state.sqlite < request.json
+```
+
+The `begin` operation accepts a signed tenant intent and returns the signed challenge for that attempt. Submit `accept_bootstrap` with the challenge ID, binding, recorder public key, possession signature and hardware evidence. The returned authority-signed receipt contains the AMD REPORT_ID, recorder key, accepted bootstrap context, appraisal time and execution nonce. Concurrent retries with the same capture return the original receipt. A conflicting capture is rejected.
+
+Submit `appraise_execution` with the challenge ID and the signed execution capture while the challenge is live. The Authority loads the receipt from SQLite and checks both the recorder signature and the hardware evidence. For an encrypted Pod, call `authorize_key_release` with the preparation capture, then submit the signed KBS delivery to `admit_pod` before accepting the bootstrap. See the [operator request types](src/gcp_operator/snp.rs) and [offline replay](../verifier/README.md#gcp-snp-hardware-replay).

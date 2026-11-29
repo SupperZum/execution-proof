@@ -31,6 +31,15 @@ pub const KATA_SOCKET: &str = "/run/onb17/kata-agent.sock";
 pub const MAX_PUBLIC_EXPORT: usize = 12 << 20;
 pub const WORKLOAD_POLICY_PATH: &str = "/onb17/policy/workload.json";
 pub const WORKLOAD_POLICY_BYTES: &[u8] = br#"{"version":1,"purpose":"qlad.execution-proof.gcp-static-workload-policy.v1","uid":1000,"gid":1000,"syscalls":["execveat","exit_group","write"],"image_bytes":33554432,"inodes":4096}"#;
+const SNP_WORKLOAD_POLICY_BYTES: &[u8] = br#"{"version":1,"purpose":"qlad.execution-proof.gcp-static-workload-policy.v1","uid":1000,"gid":1000,"syscalls":["execveat","exit_group","read","write"],"image_bytes":33554432,"inodes":4096}"#;
+
+pub fn workload_policy_bytes(snp: bool) -> &'static [u8] {
+    if snp {
+        SNP_WORKLOAD_POLICY_BYTES
+    } else {
+        WORKLOAD_POLICY_BYTES
+    }
+}
 pub const WORKLOAD_UID: u32 = 1000;
 pub const WORKLOAD_GID: u32 = 1000;
 pub const WORKLOAD_SYSCALLS: [&str; 3] = ["execveat", "exit_group", "write"];
@@ -137,7 +146,10 @@ pub unsafe fn load(role: Role) -> Result<LoadedRole> {
     load_capsule(role, unsafe { take_inherited_capsule() }?)
 }
 
-unsafe fn take_inherited_capsule() -> Result<File> {
+/// Take the sealed public capsule for a profile-specific decoder.
+/// # Safety
+/// The descriptor ownership and call-once requirements of [`load`] apply.
+pub unsafe fn take_inherited_capsule() -> Result<File> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static TAKEN: AtomicBool = AtomicBool::new(false);
     if TAKEN.swap(true, Ordering::AcqRel) {
@@ -177,6 +189,9 @@ pub fn load_capsule(role: Role, capsule_file: File) -> Result<LoadedRole> {
         expected: expected_startup,
         sandbox_gateway,
     } = load_embedded(role)?;
+    if config.snp_role_policy_sha384.is_some() {
+        return Err(StartupRejected);
+    }
     let (binding, artifacts) = authenticate_artifacts(
         &config,
         &c,
@@ -300,12 +315,13 @@ pub fn load_embedded(role: Role) -> Result<EmbeddedRole> {
         }
         None => false,
     };
+    let workload_policy = workload_policy_bytes(config.snp_role_policy_sha384.is_some());
     if core.config_sha384 != hash(&c)
         || config.rpc_policy_sha384 != hash(rpc_policy_bytes(sandbox_gateway))
         || !core.leaves.iter().any(|l| {
             l.path == WORKLOAD_POLICY_PATH
-                && l.sha384 == hash(WORKLOAD_POLICY_BYTES)
-                && l.size_bytes == WORKLOAD_POLICY_BYTES.len() as u64
+                && l.sha384 == hash(workload_policy)
+                && l.size_bytes == workload_policy.len() as u64
         })
     {
         return Err(StartupRejected);

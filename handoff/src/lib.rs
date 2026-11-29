@@ -19,6 +19,8 @@ pub use execution_proof_contract::execution_quote;
 #[cfg(all(target_os = "linux", feature = "rootfs-transfer"))]
 pub mod fd_transport;
 #[cfg(all(target_os = "linux", feature = "gcp-startup"))]
+pub mod gcp_snp_startup;
+#[cfg(all(target_os = "linux", feature = "gcp-startup"))]
 pub mod gcp_startup;
 #[cfg(all(target_os = "linux", feature = "rootfs-custody"))]
 pub mod rootfs_custody;

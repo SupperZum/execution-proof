@@ -7,6 +7,8 @@ mod clock;
 pub mod gcp;
 #[cfg(feature = "gcp")]
 pub mod gcp_operator;
+#[cfg(feature = "gcp")]
+pub mod gcp_snp;
 mod policy_admission;
 mod store;
 

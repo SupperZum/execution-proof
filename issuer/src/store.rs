@@ -69,6 +69,24 @@ const GCP_JOURNAL_SCHEMA: &str = "CREATE TABLE gcp_journal (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
  bucket TEXT CHECK(bucket IS NULL OR length(bucket) BETWEEN 3 AND 63)
 ) STRICT";
+#[cfg(feature = "gcp")]
+const SNP_SCHEMA: &str = "CREATE TABLE snp_bootstrap (
+ challenge_id TEXT PRIMARY KEY REFERENCES challenges(challenge_id),
+ context BLOB NOT NULL CHECK(length(context)=48),
+ receipt BLOB NOT NULL CHECK(length(receipt) BETWEEN 1 AND 16384)
+) STRICT";
+#[cfg(feature = "gcp")]
+const SNP_KEY_RELEASE_SCHEMA: &str = "CREATE TABLE snp_key_release (
+ challenge_id TEXT PRIMARY KEY REFERENCES challenges(challenge_id),
+ context BLOB NOT NULL CHECK(length(context)=48),
+ receipt BLOB NOT NULL CHECK(length(receipt) BETWEEN 1 AND 16384)
+) STRICT";
+#[cfg(feature = "gcp")]
+const SNP_ADMISSION_SCHEMA: &str = "CREATE TABLE snp_admission (
+ challenge_id TEXT PRIMARY KEY REFERENCES challenges(challenge_id),
+ context BLOB NOT NULL CHECK(length(context)=48),
+ receipt BLOB NOT NULL CHECK(length(receipt) BETWEEN 1 AND 16384)
+) STRICT";
 const POLICY_SCHEMA: &str = "CREATE TABLE policy_admissions (
  grant_id TEXT PRIMARY KEY REFERENCES challenges(grant_id),
  expected_json BLOB NOT NULL CHECK(length(expected_json) BETWEEN 1 AND 16384),
@@ -84,6 +102,11 @@ const POLICY_SCHEMA: &str = "CREATE TABLE policy_admissions (
 
 #[derive(Clone, Copy)]
 enum StoreProfile {
+    #[cfg(feature = "gcp")]
+    SnpHardware {
+        key_release: bool,
+        pod_admission: bool,
+    },
     Legacy,
     PolicyAdmission([u8; 32]),
     #[cfg(feature = "gcp")]
@@ -95,6 +118,19 @@ enum StoreProfile {
 impl StoreProfile {
     fn version(self) -> i64 {
         match self {
+            #[cfg(feature = "gcp")]
+            Self::SnpHardware {
+                pod_admission: true,
+                ..
+            } => 8,
+            #[cfg(feature = "gcp")]
+            Self::SnpHardware {
+                key_release: true, ..
+            } => 7,
+            #[cfg(feature = "gcp")]
+            Self::SnpHardware {
+                key_release: false, ..
+            } => 6,
             Self::Legacy => SCHEMA_VERSION,
             Self::PolicyAdmission(_) => POLICY_SCHEMA_VERSION,
             #[cfg(feature = "gcp")]
@@ -103,10 +139,43 @@ impl StoreProfile {
     }
     fn policy_authority(self) -> Option<[u8; 32]> {
         match self {
+            #[cfg(feature = "gcp")]
+            Self::SnpHardware { .. } => None,
             Self::Legacy => None,
             Self::PolicyAdmission(key) => Some(key),
             #[cfg(feature = "gcp")]
             Self::GcpPolicyAdmission { authority, .. } => Some(authority),
+        }
+    }
+}
+
+#[cfg(feature = "gcp")]
+#[derive(Clone, Copy)]
+pub(crate) enum SnpArtifact {
+    Admission,
+    Bootstrap,
+    KeyRelease,
+}
+
+#[cfg(feature = "gcp")]
+impl SnpArtifact {
+    fn table(self, profile: StoreProfile) -> Result<&'static str, StoreError> {
+        match (self, profile) {
+            (Self::Bootstrap, StoreProfile::SnpHardware { .. }) => Ok("snp_bootstrap"),
+            (
+                Self::Admission,
+                StoreProfile::SnpHardware {
+                    pod_admission: true,
+                    ..
+                },
+            ) => Ok("snp_admission"),
+            (
+                Self::KeyRelease,
+                StoreProfile::SnpHardware {
+                    key_release: true, ..
+                },
+            ) => Ok("snp_key_release"),
+            _ => Err(StoreError::IdentityMismatch),
         }
     }
 }
@@ -356,6 +425,20 @@ impl Store {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(META_SCHEMA)?;
         transaction.execute_batch(RECORD_SCHEMA)?;
+        #[cfg(feature = "gcp")]
+        if let StoreProfile::SnpHardware {
+            key_release,
+            pod_admission,
+        } = profile
+        {
+            transaction.execute_batch(SNP_SCHEMA)?;
+            if key_release {
+                transaction.execute_batch(SNP_KEY_RELEASE_SCHEMA)?;
+            }
+            if pod_admission {
+                transaction.execute_batch(SNP_ADMISSION_SCHEMA)?;
+            }
+        }
         if profile.policy_authority().is_some() {
             transaction.execute_batch(POLICY_SCHEMA)?;
         }
@@ -453,6 +536,82 @@ impl Store {
             capacity,
             profile,
         })
+    }
+
+    #[cfg(feature = "gcp")]
+    pub(crate) fn snp_hardware(
+        path: &Path,
+        identity: &str,
+        capacity: usize,
+        clock: &dyn IssuerClock,
+        initialize: bool,
+        key_release: bool,
+        pod_admission: bool,
+    ) -> Result<Self, StoreError> {
+        let profile = StoreProfile::SnpHardware {
+            key_release,
+            pod_admission,
+        };
+        if initialize {
+            Self::initialize_profile(path, identity, capacity, clock, profile, None)
+        } else {
+            Self::open_profile(path, identity, capacity, profile, None)
+        }
+    }
+
+    #[cfg(feature = "gcp")]
+    pub(crate) fn accept_snp_artifact(
+        &self,
+        artifact: SnpArtifact,
+        challenge_id: &str,
+        context: &[u8; 48],
+        receipt: &[u8],
+        clock: &dyn IssuerClock,
+    ) -> Result<Vec<u8>, StoreError> {
+        let table = artifact.table(self.profile)?;
+        bounded_wire(receipt)?;
+        let mut conn = self.connection.lock().map_err(|_| StoreError::Corrupt)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reservation = find_challenge(&tx, challenge_id)?.decode()?.0;
+        let now = observe_clock(&tx, clock)?;
+        if let Err(error) = check_record_window(&reservation, now) {
+            tx.commit()?;
+            return Err(error);
+        }
+        tx.execute(
+            &format!(
+                "INSERT INTO {table}(challenge_id,context,receipt) VALUES (?1,?2,?3)
+                 ON CONFLICT(challenge_id) DO NOTHING"
+            ),
+            params![challenge_id, context.as_slice(), receipt],
+        )?;
+        let (stored_context, stored): (Vec<u8>, Vec<u8>) = tx.query_row(
+            &format!("SELECT context,receipt FROM {table} WHERE challenge_id=?1"),
+            [challenge_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        tx.commit()?;
+        if stored_context != context {
+            return Err(StoreError::Conflict);
+        }
+        Ok(stored)
+    }
+
+    #[cfg(feature = "gcp")]
+    pub(crate) fn snp_artifact(
+        &self,
+        artifact: SnpArtifact,
+        challenge_id: &str,
+    ) -> Result<Vec<u8>, StoreError> {
+        let table = artifact.table(self.profile)?;
+        let conn = self.connection.lock().map_err(|_| StoreError::Corrupt)?;
+        conn.query_row(
+            &format!("SELECT receipt FROM {table} WHERE challenge_id=?1"),
+            [challenge_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)
     }
 
     /// A repeated logical attempt returns its original nonce and grant ID.
@@ -962,6 +1121,20 @@ fn validate_database(
     }
     if profile.policy_authority().is_some() {
         expected_schema.push(("policy_admissions".into(), POLICY_SCHEMA.into()));
+    }
+    #[cfg(feature = "gcp")]
+    if let StoreProfile::SnpHardware {
+        key_release,
+        pod_admission,
+    } = profile
+    {
+        if pod_admission {
+            expected_schema.push(("snp_admission".into(), SNP_ADMISSION_SCHEMA.into()));
+        }
+        expected_schema.push(("snp_bootstrap".into(), SNP_SCHEMA.into()));
+        if key_release {
+            expected_schema.push(("snp_key_release".into(), SNP_KEY_RELEASE_SCHEMA.into()));
+        }
     }
     expected_schema.push(("store_meta".into(), META_SCHEMA.into()));
     if definitions != expected_schema {

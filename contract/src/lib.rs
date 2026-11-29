@@ -24,6 +24,7 @@ pub mod gcp_execution_quote;
 pub mod gcp_policy_receipt;
 pub mod gcp_profile;
 pub mod gcp_session;
+pub mod gcp_snp;
 pub mod gcp_startup;
 pub mod policy_receipt;
 pub mod session;

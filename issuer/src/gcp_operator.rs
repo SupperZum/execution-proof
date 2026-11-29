@@ -4,6 +4,8 @@
 //! StartupPlan's task selector/snapshot are operator-selected public bindings;
 //! a frontend must pin them rather than blindly forward hostile CP values.
 
+mod snp;
+
 use crate::{
     gcp::{GcpBootstrapSubmission, GcpIssuer, GcpIssuerConfig, GcpIssuerError},
     AdmissionPublicationKind, GrantPublication,
@@ -88,6 +90,29 @@ pub enum Publication {
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ResponseBody {
+    SnpPodAdmitted {
+        authorization: execution_proof_contract::Signed<
+            execution_proof_contract::admission::snp::Authorization,
+        >,
+    },
+    SnpExecution {
+        appraisal: execution_proof_verifier::gcp_snp::HardwareReplay,
+    },
+    SnpChallenge {
+        challenge: execution_proof_contract::Signed<
+            execution_proof_contract::bootstrap::BootstrapChallenge,
+        >,
+    },
+    SnpBootstrapAccepted {
+        receipt: execution_proof_contract::Signed<
+            execution_proof_contract::gcp_snp::session::BootstrapReceipt,
+        >,
+    },
+    SnpKeyReleaseAuthorized {
+        authorization: execution_proof_contract::Signed<
+            execution_proof_contract::gcp_snp::key_release::KeyReleaseAuthorization,
+        >,
+    },
     Initialized,
     Challenge {
         signed_challenge_json: Vec<u8>,
@@ -605,7 +630,15 @@ fn protect_process() -> Result<(), PublicError> {
 }
 fn run_inner() -> Result<Response, PublicError> {
     protect_process()?;
-    let args = Arguments::parse(std::env::args_os().skip(1))?;
+    let mut args = std::env::args_os().skip(1).peekable();
+    if matches!(
+        args.peek().and_then(|a| a.to_str()),
+        Some("snp-init" | "snp-request")
+    ) {
+        let initialize = args.next().as_deref() == Some(std::ffi::OsStr::new("snp-init"));
+        return snp::run(initialize, &args.collect::<Vec<_>>());
+    }
+    let args = Arguments::parse(args)?;
     if args.initialize {
         authority(&args, crate::gcp::OpenMode::Initialize)?;
         return Ok(Response::new(ResponseBody::Initialized));

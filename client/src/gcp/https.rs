@@ -17,6 +17,7 @@ pub enum GcpLaunchRoute {
     ResourceChallenge,
     ResourceDecision,
     CredentialDelivery,
+    SnpKeyRelease,
 }
 
 impl GcpLaunchRoute {
@@ -27,6 +28,9 @@ impl GcpLaunchRoute {
             Self::ResourceChallenge => "/kbs/launch/gcp/v2/resource-challenge",
             Self::ResourceDecision => "/kbs/launch/gcp/v2/resource-decision",
             Self::CredentialDelivery => "/kbs/launch/gcp/v2/credential-delivery",
+            Self::SnpKeyRelease => {
+                execution_proof_contract::gcp_snp::key_release::KEY_RELEASE_HTTP_PATH
+            }
         }
     }
 }

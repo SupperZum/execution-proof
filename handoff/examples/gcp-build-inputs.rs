@@ -10,7 +10,7 @@ use execution_proof_contract::gcp_artifact::{
     validate_config_core, MAX_CONFIG_BYTES, MAX_CORE_BYTES,
 };
 use execution_proof_handoff::gcp_startup::{
-    rpc_policy_bytes, WORKLOAD_POLICY_BYTES, WORKLOAD_POLICY_PATH,
+    rpc_policy_bytes, workload_policy_bytes, WORKLOAD_POLICY_PATH,
 };
 use ring::digest::{digest, SHA384};
 
@@ -37,7 +37,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         [mode] if mode == "--sandbox-rpc-policy" => {
             io::stdout().write_all(rpc_policy_bytes(true))?
         }
-        [mode] if mode == "--workload-policy" => io::stdout().write_all(WORKLOAD_POLICY_BYTES)?,
+        [mode] if mode == "--workload-policy" => {
+            io::stdout().write_all(workload_policy_bytes(false))?
+        }
+        [mode] if mode == "--snp-workload-policy" => {
+            io::stdout().write_all(workload_policy_bytes(true))?
+        }
         [config, core, relay @ ..] if relay.len() <= 1 => {
             let (config, core) = validate_config_core(
                 &read_input(config, MAX_CONFIG_BYTES)?,
@@ -54,12 +59,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                     return Err("relay config supplied without a pinned relay".into())
                 }
             };
-            let workload_sha384 = sha384(WORKLOAD_POLICY_BYTES);
+            let snp = config.snp_role_policy_sha384.is_some();
+            if snp && sandbox_gateway && !config.snp_encrypted_rootfs {
+                return Err("measured SNP rootfs requires the direct Kata RPC policy".into());
+            }
+            let workload = workload_policy_bytes(snp);
+            let workload_sha384 = sha384(workload);
             if config.rpc_policy_sha384 != sha384(rpc_policy_bytes(sandbox_gateway))
                 || !core.leaves.iter().any(|leaf| {
                     leaf.path == WORKLOAD_POLICY_PATH
                         && leaf.sha384 == workload_sha384
-                        && leaf.size_bytes == WORKLOAD_POLICY_BYTES.len() as u64
+                        && leaf.size_bytes == workload.len() as u64
                 })
             {
                 return Err("producer must use the fixed GCP RPC and workload policy bytes".into());
@@ -67,7 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: gcp-build-inputs CONFIG.json PRODUCER-CORE.json [RELAY.json] | --rpc-policy | --sandbox-rpc-policy | --workload-policy"
+                "usage: gcp-build-inputs CONFIG.json PRODUCER-CORE.json [RELAY.json] | --rpc-policy | --sandbox-rpc-policy | --workload-policy | --snp-workload-policy"
                     .into(),
             );
         }

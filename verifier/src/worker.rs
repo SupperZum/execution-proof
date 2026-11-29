@@ -426,6 +426,21 @@ pub fn run_gcp_bootstrap_history_worker(
     Ok(response)
 }
 
+/// Runs the SNP hardware worker through the same sealed, offline process boundary.
+pub(crate) fn run_snp_worker(
+    worker: &TrustedWorker,
+    request: &execution_proof_contract::gcp_snp::wire::WorkerRequest<
+        &execution_proof_contract::gcp_snp::wire::Evidence,
+    >,
+) -> Result<execution_proof_contract::gcp_snp::wire::WorkerResult, WorkerError> {
+    let input = serde_json::to_vec(request).map_err(|_| WorkerError::InvalidRequest)?;
+    if input.len() > 4 << 20 {
+        return Err(WorkerError::TooLarge);
+    }
+    let output = run_bounded(worker, &input, ELAPSED_LIMIT)?;
+    serde_json::from_slice(&output).map_err(|_| WorkerError::InvalidResponse)
+}
+
 pub fn verify_with_worker(
     graph: crate::ValidatedGraph,
     worker: &TrustedWorker,

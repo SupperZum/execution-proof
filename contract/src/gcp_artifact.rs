@@ -11,6 +11,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const ARTIFACT_VERSION: u16 = 1;
 pub const CLOSED_BOOT_CONFIG_PURPOSE: &str = "qlad.execution-proof.gcp-closed-boot-config.v1";
+pub const SNP_ROLE_POLICY_PATH: &str = "/onb17/policy/gcp-snp-role.json";
+pub const SNP_ROOTFS_PATH: &str = "/onb17/workload/rootfs.erofs";
+pub const SNP_WORKLOAD_MANIFEST_PATH: &str = "/onb17/workload/manifest.json";
+pub const SNP_PREPARATION_CONFIG_PATH: &str = "/onb17/policy/preparation.json";
+pub const MAX_SNP_ROLE_POLICY_BYTES: u64 = 4096;
+pub const MAX_SNP_ROOTFS_BYTES: u64 = 32 << 20;
+pub const MAX_SNP_PREPARATION_CONFIG_BYTES: u64 = 32 << 10;
 pub const PRODUCER_CORE_PURPOSE: &str = "qlad.execution-proof.gcp-producer-core.v1";
 pub const BOOT_ARTIFACT_MANIFEST_PURPOSE: &str =
     "qlad.execution-proof.gcp-boot-artifact-manifest.v1";
@@ -134,6 +141,10 @@ pub struct ClosedBootConfigV1 {
     pub host_transport: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_relay: Option<GcpManagementRelayV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snp_role_policy_sha384: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub snp_encrypted_rootfs: bool,
     pub generic_attestation_rpc_enabled: bool,
     pub limits: ClosedBootLimitsV1,
 }
@@ -169,6 +180,11 @@ impl ClosedBootConfigV1 {
             &self.writer_policy_sha384,
         ] {
             nonzero_hash(hash)?;
+        }
+        if let Some(hash) = &self.snp_role_policy_sha384 {
+            nonzero_hash(hash)?;
+        } else if self.snp_encrypted_rootfs {
+            return Err(Error::InvalidField);
         }
         let paths = [
             &self.bootstrap_path,
@@ -426,6 +442,37 @@ impl ProducerCoreV1 {
         Ok(v)
     }
     fn check_config(&self, c: &ClosedBootConfigV1) -> Result<(), Error> {
+        let snp_policy = self
+            .leaves
+            .iter()
+            .find(|leaf| leaf.path == SNP_ROLE_POLICY_PATH);
+        let measured_rootfs = self.leaves.iter().find(|leaf| leaf.path == SNP_ROOTFS_PATH);
+        let measured_manifest = self
+            .leaves
+            .iter()
+            .find(|leaf| leaf.path == SNP_WORKLOAD_MANIFEST_PATH);
+        match (&c.snp_role_policy_sha384, snp_policy) {
+            (None, None) if measured_rootfs.is_none() => {}
+            (Some(hash), Some(leaf))
+                if leaf.kind == ProducerLeafKind::Data
+                    && &leaf.sha384 == hash
+                    && leaf.size_bytes <= MAX_SNP_ROLE_POLICY_BYTES
+                    && valid_snp_workload(
+                        c.snp_encrypted_rootfs,
+                        measured_rootfs,
+                        measured_manifest,
+                    ) => {}
+            _ => return Err(Error::BindingMismatch),
+        }
+        if c.snp_encrypted_rootfs
+            && !self.leaves.iter().any(|leaf| {
+                leaf.path == SNP_PREPARATION_CONFIG_PATH
+                    && leaf.kind == ProducerLeafKind::Data
+                    && leaf.size_bytes <= MAX_SNP_PREPARATION_CONFIG_BYTES
+            })
+        {
+            return Err(Error::BindingMismatch);
+        }
         for (kind, path) in [
             (ProducerLeafKind::BootstrapBinary, &c.bootstrap_path),
             (ProducerLeafKind::CdhBinary, &c.cdh_path),
@@ -549,6 +596,24 @@ impl ProducerCoreV1 {
         }
         Ok(())
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+fn valid_snp_workload(
+    encrypted: bool,
+    rootfs: Option<&ProducerLeafV1>,
+    manifest: Option<&ProducerLeafV1>,
+) -> bool {
+    if encrypted {
+        return rootfs.is_none() && manifest.is_none();
+    }
+    rootfs.is_some_and(|leaf| {
+        leaf.kind == ProducerLeafKind::Data && leaf.size_bytes <= MAX_SNP_ROOTFS_BYTES
+    }) && manifest
+        .is_some_and(|leaf| leaf.kind == ProducerLeafKind::Data && leaf.size_bytes <= 4096)
 }
 
 /// A is external to the PE. No V, B, qualification decision, or self digest can

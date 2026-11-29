@@ -133,7 +133,77 @@ fn run() -> Result<execution_proof_verifier::VerificationVerdict, VerificationEr
     Ok(verdict)
 }
 
+extern "C" fn snp_resource_limit(_: libc::c_int) {
+    cli_output::watchdog(b"{\"status\":\"unproven\",\"reason\":\"snp_resource_limit\"}\n");
+}
+
+fn snp_hardware(
+    args: &[std::ffi::OsString],
+) -> Result<execution_proof_verifier::gcp_snp::HardwareReplay, VerificationError> {
+    use execution_proof_contract::gcp_snp::session::{HardwarePack, Trust};
+    let (files, evaluation_time) = match args {
+        [files @ .., flag, value] if flag == "--at-unix" => (
+            files,
+            Some(
+                value
+                    .to_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or(VerificationError::Invalid("snp_evaluation_time"))?,
+            ),
+        ),
+        files => (files, None),
+    };
+    let [pack, trust, expected_intent, worker, digest] = files else {
+        return Err(VerificationError::Invalid(
+            "expected_snp_pack_trust_intent_worker_digest",
+        ));
+    };
+    cli_output::limits(snp_resource_limit)?;
+    let pack: HardwarePack = serde_json::from_slice(&read(Path::new(pack), 8 << 20)?)
+        .map_err(|_| VerificationError::Invalid("snp_pack"))?;
+    let trust: Trust = serde_json::from_slice(&read(Path::new(trust), 1 << 20)?)
+        .map_err(|_| VerificationError::Invalid("snp_trust"))?;
+    let worker = TrustedWorker::open(
+        Path::new(worker),
+        digest
+            .to_str()
+            .ok_or(VerificationError::Invalid("snp_worker_pin"))?,
+    )
+    .map_err(|_| VerificationError::BackendUnavailable("snp_worker_unavailable"))?
+    .with_process_budget();
+    let at = match evaluation_time {
+        Some(t) => t,
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| VerificationError::BackendUnavailable("clock_unavailable"))?
+            .as_secs(),
+    };
+    execution_proof_verifier::gcp_snp::replay(
+        &pack,
+        &trust,
+        expected_intent
+            .to_str()
+            .ok_or(VerificationError::Invalid("snp_expected_intent"))?,
+        at,
+        &worker,
+    )
+}
+
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("snp-hardware")) {
+        match snp_hardware(&std::env::args_os().skip(2).collect::<Vec<_>>()) {
+            Ok(facts) => cli_output::finish_json(&facts, 0),
+            Err(e) => {
+                let invalid = matches!(e, VerificationError::Invalid(_));
+                cli_output::finish_json(
+                    &serde_json::json!({
+                        "status":if invalid{"invalid"}else{"unproven"},"reason":e.to_string()
+                    }),
+                    if invalid { 1 } else { 2 },
+                )
+            }
+        }
+    }
     let verdict = match cli_output::limits(resource_limit).and_then(|_| run()) {
         Ok(value) => value,
         Err(error) => error.gcp_verdict(),

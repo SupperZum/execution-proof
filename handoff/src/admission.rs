@@ -7,6 +7,7 @@
 //! Production preparation remains unavailable. This is neither durable replay
 //! protection nor a claim of TEE/clone-resistant state or observed execution.
 
+pub use execution_proof_contract::LaunchBinding;
 use execution_proof_contract::{
     admission::{
         verify_admission_authorization_historical, AdmissionExpectations,
@@ -16,8 +17,8 @@ use execution_proof_contract::{
         verify_policy_aggregate, AggregateExpectations, POLICY_AGGREGATE_PROFILE,
         POLICY_AGGREGATE_PURPOSE, POLICY_AGGREGATE_VERSION,
     },
-    verify_launch_grant_historical, GrantExpectations, LaunchBinding, LaunchGrant, ValidityWindow,
-    GRANT_PURPOSE, MAX_WIRE_BYTES, VERSION,
+    verify_launch_grant_historical, GrantExpectations, LaunchGrant, ValidityWindow, GRANT_PURPOSE,
+    MAX_WIRE_BYTES, VERSION,
 };
 use ring::{
     digest,
@@ -37,6 +38,8 @@ pub use receiver::{
 };
 
 pub mod gcp;
+#[cfg(feature = "gcp-startup")]
+pub mod snp;
 
 pub struct GuestAdmissionConfig {
     pub grant: GrantExpectations,
@@ -81,6 +84,9 @@ pub struct AcceptedAttemptContext {
     authorization: VerifiedAdmissionAuthorization,
     workflow_id: String,
     resource_path: [String; 3],
+    snp_authorization: Option<
+        execution_proof_contract::Signed<execution_proof_contract::admission::snp::Authorization>,
+    >,
 }
 
 impl AcceptedAttemptContext {
@@ -196,10 +202,21 @@ struct State {
 /// lifetime. State loss creates a fresh nonce, rejecting old receipts; it cannot
 /// restore an old consumed grant or provide durable/clone-resistant protection.
 pub struct GuestAdmissionGate {
-    grant: GrantExpectations,
     expected_grant_digest: String,
-    expected: AdmissionExpectations,
+    verification: Verification,
     state: Mutex<State>,
+}
+
+enum Verification {
+    Legacy {
+        grant: GrantExpectations,
+        expected: Box<AdmissionExpectations>,
+    },
+    #[cfg(feature = "gcp-startup")]
+    Snp {
+        config: Box<snp::SnpGuestAdmissionConfig>,
+        guest_nonce: String,
+    },
 }
 
 impl GuestAdmissionGate {
@@ -238,10 +255,6 @@ impl GuestAdmissionGate {
         {
             return Err(GuestAdmissionError::InvalidConfiguration);
         }
-        let mut nonce = [0; 32];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| GuestAdmissionError::EntropyUnavailable)?;
         let expected = AdmissionExpectations {
             authority_public_key: config.grant.authority_public_key,
             aggregate: config.aggregate,
@@ -249,19 +262,54 @@ impl GuestAdmissionGate {
             issuer: config.issuer,
             boot_id: binding.boot_id.clone(),
             attempt_id: binding.attempt_id.clone(),
-            guest_nonce: hex(&nonce),
+            guest_nonce: Self::fresh_nonce()?,
             admission_policy_sha384: config.admission_policy_sha384,
         };
         Ok(Self {
-            grant: config.grant,
             expected_grant_digest,
-            expected,
+            verification: Verification::Legacy {
+                grant: config.grant,
+                expected: Box::new(expected),
+            },
             state: Mutex::new(State::default()),
         })
     }
 
+    #[cfg(feature = "gcp-startup")]
+    pub fn new_snp(config: snp::SnpGuestAdmissionConfig) -> Result<Self, GuestAdmissionError> {
+        Ok(Self {
+            expected_grant_digest: config.permit_sha384().into(),
+            verification: Verification::Snp {
+                config: Box::new(config),
+                guest_nonce: Self::fresh_nonce()?,
+            },
+            state: Mutex::new(State::default()),
+        })
+    }
+
+    fn fresh_nonce() -> Result<String, GuestAdmissionError> {
+        let mut nonce = [0; 32];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| GuestAdmissionError::EntropyUnavailable)?;
+        Ok(hex(&nonce))
+    }
+
     pub fn challenge_nonce(&self) -> &str {
-        &self.expected.guest_nonce
+        match &self.verification {
+            Verification::Legacy { expected, .. } => &expected.guest_nonce,
+            #[cfg(feature = "gcp-startup")]
+            Verification::Snp { guest_nonce, .. } => guest_nonce,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "rootfs-custody"))]
+    fn set_enrolled_nonce(&mut self, nonce: &[u8; 32]) {
+        match &mut self.verification {
+            Verification::Legacy { expected, .. } => expected.guest_nonce = hex(nonce),
+            #[cfg(feature = "gcp-startup")]
+            Verification::Snp { guest_nonce, .. } => *guest_nonce = hex(nonce),
+        }
     }
 
     /// Authenticates one committed receipt for this still-live pending nonce.
@@ -292,22 +340,33 @@ impl GuestAdmissionGate {
                 Err(GuestAdmissionError::Conflict)
             };
         }
-        let grant = verify_launch_grant_historical(grant_json, &self.grant)?;
-        if grant.grant_digest() != self.expected_grant_digest {
-            return Err(GuestAdmissionError::BindingMismatch);
-        }
-        let aggregate = verify_policy_aggregate(aggregate_json, &grant, &self.expected.aggregate)?;
-        let authorization = verify_admission_authorization_historical(
-            receipt_json,
-            &grant,
-            &aggregate,
-            &self.expected,
-        )?;
-        let request = &aggregate.statement().request;
-        state.accepted = Some(AcceptedAttemptContext {
-            authorization,
-            workflow_id: request.workflow_id.clone(),
-            resource_path: request.resource_path.clone(),
+        state.accepted = Some(match &self.verification {
+            Verification::Legacy { grant, expected } => {
+                let grant = verify_launch_grant_historical(grant_json, grant)?;
+                if grant.grant_digest() != self.expected_grant_digest {
+                    return Err(GuestAdmissionError::BindingMismatch);
+                }
+                let aggregate =
+                    verify_policy_aggregate(aggregate_json, &grant, &expected.aggregate)?;
+                let authorization = verify_admission_authorization_historical(
+                    receipt_json,
+                    &grant,
+                    &aggregate,
+                    expected,
+                )?;
+                let request = &aggregate.statement().request;
+                AcceptedAttemptContext {
+                    authorization,
+                    workflow_id: request.workflow_id.clone(),
+                    resource_path: request.resource_path.clone(),
+                    snp_authorization: None,
+                }
+            }
+            #[cfg(feature = "gcp-startup")]
+            Verification::Snp {
+                config,
+                guest_nonce,
+            } => config.verify(guest_nonce, grant_json, aggregate_json, receipt_json)?,
         });
         state.verified = Some(Bundle {
             grant: grant_json.to_vec(),

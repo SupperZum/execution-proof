@@ -1031,3 +1031,160 @@ fn interrupted_init_can_retry_and_cannot_replace_the_committed_database() {
         reserved.grant_id
     );
 }
+
+#[cfg(feature = "gcp")]
+#[test]
+fn snp_receipt_is_immutable_across_reopen_and_scoped_to_its_challenge() {
+    let dir = TestDir::new();
+    let db = dir.0.join("snp.db");
+    let store = Store::snp_hardware(&db, &identity(), 2, &FixedClock, true, false, false).unwrap();
+    let a = store
+        .reserve(&candidate("first", 1), &FixedClock, 60)
+        .unwrap()
+        .challenge
+        .challenge_id;
+    let b = store
+        .reserve(&candidate("second", 2), &FixedClock, 60)
+        .unwrap()
+        .challenge
+        .challenge_id;
+    assert!(matches!(
+        store.snp_artifact(SnpArtifact::Bootstrap, &a),
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store.accept_snp_artifact(
+            SnpArtifact::KeyRelease,
+            &a,
+            &[1; 48],
+            b"release",
+            &FixedClock
+        ),
+        Err(StoreError::IdentityMismatch)
+    ));
+    assert_eq!(
+        store
+            .accept_snp_artifact(
+                SnpArtifact::Bootstrap,
+                &a,
+                &[1; 48],
+                b"original",
+                &FixedClock
+            )
+            .unwrap(),
+        b"original"
+    );
+    drop(store);
+    let store = Store::snp_hardware(&db, &identity(), 2, &FixedClock, false, false, false).unwrap();
+    assert_eq!(
+        store
+            .accept_snp_artifact(SnpArtifact::Bootstrap, &a, &[1; 48], b"retry", &FixedClock)
+            .unwrap(),
+        b"original"
+    );
+    assert!(matches!(
+        store.accept_snp_artifact(
+            SnpArtifact::Bootstrap,
+            &a,
+            &[2; 48],
+            b"conflict",
+            &FixedClock
+        ),
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        store.snp_artifact(SnpArtifact::Bootstrap, &b),
+        Err(StoreError::NotFound)
+    ));
+    assert!(Store::open_existing(&db, &identity(), 2).is_err());
+}
+
+#[cfg(feature = "gcp")]
+#[test]
+fn snp_pod_admission_is_committed_once_across_processes() {
+    let dir = TestDir::new();
+    let db = dir.0.join("snp-pod-admission.db");
+    let store = Store::snp_hardware(&db, &identity(), 2, &FixedClock, true, true, true).unwrap();
+    let id = store
+        .reserve(
+            &candidate("pod-4d5b8db8-12dc-4ba3-b999-317abc59bb0d", 11),
+            &FixedClock,
+            60,
+        )
+        .unwrap()
+        .challenge
+        .challenge_id;
+    let artifact = SnpArtifact::Admission;
+    assert!(matches!(
+        store.snp_artifact(artifact, &id),
+        Err(StoreError::NotFound)
+    ));
+    let first = store
+        .accept_snp_artifact(artifact, &id, &[12; 48], b"original", &FixedClock)
+        .unwrap();
+    drop(store);
+    assert!(Store::snp_hardware(&db, &identity(), 2, &FixedClock, false, true, false).is_err());
+    let reopened =
+        Store::snp_hardware(&db, &identity(), 2, &FixedClock, false, true, true).unwrap();
+    assert_eq!(reopened.snp_artifact(artifact, &id).unwrap(), first);
+    assert_eq!(
+        reopened
+            .accept_snp_artifact(artifact, &id, &[12; 48], b"retry", &FixedClock)
+            .unwrap(),
+        first
+    );
+    assert!(matches!(
+        reopened.accept_snp_artifact(artifact, &id, &[13; 48], b"changed", &FixedClock),
+        Err(StoreError::Conflict)
+    ));
+}
+
+#[cfg(feature = "gcp")]
+#[test]
+fn snp_key_release_binds_one_preparation_context_across_restarts() {
+    let dir = TestDir::new();
+    let db = dir.0.join("encrypted-snp.db");
+    let store = Store::snp_hardware(&db, &identity(), 2, &FixedClock, true, true, false).unwrap();
+    let id = store
+        .reserve(&candidate("encrypted", 7), &FixedClock, 60)
+        .unwrap()
+        .challenge
+        .challenge_id;
+    let release = SnpArtifact::KeyRelease;
+    assert_eq!(
+        store
+            .accept_snp_artifact(release, &id, &[1; 48], b"first recipient", &FixedClock)
+            .unwrap(),
+        b"first recipient"
+    );
+    assert!(matches!(
+        store.snp_artifact(SnpArtifact::Bootstrap, &id),
+        Err(StoreError::NotFound)
+    ));
+    drop(store);
+    assert!(Store::snp_hardware(&db, &identity(), 2, &FixedClock, false, false, false).is_err());
+    let store = Store::snp_hardware(&db, &identity(), 2, &FixedClock, false, true, false).unwrap();
+    assert_eq!(
+        store
+            .accept_snp_artifact(release, &id, &[1; 48], b"retry", &FixedClock)
+            .unwrap(),
+        b"first recipient"
+    );
+    assert!(matches!(
+        store.accept_snp_artifact(release, &id, &[2; 48], b"foreign recipient", &FixedClock),
+        Err(StoreError::Conflict)
+    ));
+    store
+        .accept_snp_artifact(
+            SnpArtifact::Bootstrap,
+            &id,
+            &[3; 48],
+            b"bootstrap",
+            &FixedClock,
+        )
+        .unwrap();
+    assert_eq!(
+        store.snp_artifact(release, &id).unwrap(),
+        b"first recipient"
+    );
+}

@@ -73,3 +73,17 @@ gcp-execution-proof-verifier \
 The bootstrap worker checks the historical boot evidence. The execution worker
 checks the quote bound to the protected execution record. The verdict applies
 to an authorized workload attempt.
+
+## GCP SNP hardware replay
+
+The relying party supplies the [trust snapshot](../contract/src/gcp_snp/session.rs), expected signed intent digest and trusted worker pin independently of the pack. The pack contains the signed intent, signed challenge, bootstrap capture, authority-signed bootstrap receipt and signed execution capture.
+
+```sh
+gcp-execution-proof-verifier snp-hardware pack.json trust.json \
+  <expected-intent-sha384> /opt/execution-proof/gcp-snp-hardware-verifier \
+  <trusted-worker-sha384> [--at-unix <trusted-execution-appraisal-time>]
+```
+
+The verifier appraises the bootstrap at the time in the authenticated receipt and reconstructs the bootstrap context. For execution, it checks the same signed AMD REPORT_ID, the recorder signature, the phase nonce and the record digest. Execution collateral is evaluated against the verifier clock by default. An independently supplied appraisal time allows historical replay of the live hardware result under the same trust snapshot. The reported times describe verifier decisions and do not date the guest syscall.
+
+Exit 0 returns `hardware_verified` with the attempt ID, record SHA-384 and hardware facts. Exit 1 reports invalid evidence. Exit 2 reports an unproven result, including an unavailable worker or expired collateral. When the trust snapshot requires encrypted key release, replay verifies the preparation evidence, the signed release authorization and the KBS delivery receipt. When it also requires Pod admission, replay checks the signed admission against the same attempt, delivery and execution record.

@@ -144,6 +144,7 @@ impl GcpGuestAdmissionGate {
             authorization,
             workflow_id: request.workflow_id.clone(),
             resource_path: request.resource_path.clone(),
+            snp_authorization: None,
         });
         state.verified = Some(Bundle {
             grant: grant_json.to_vec(),
