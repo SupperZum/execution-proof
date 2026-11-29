@@ -64,6 +64,17 @@ class Rejected(Exception):
     pass
 
 
+def attempt_for(trust, challenge):
+    from snp_verifier import context
+
+    registered = context(challenge)
+    attempt = (registered["attempt_id"] if registered else
+               json.loads(trust)["admission"]["attempt_id"])
+    if not isinstance(attempt, str) or not re.fullmatch(ID, attempt):
+        raise ValueError("invalid attempt ID")
+    return attempt
+
+
 class Store:
     def __init__(self, directory):
         private_dir(directory)
@@ -94,9 +105,7 @@ class Store:
                 raise Conflict("signer differs from the key bound to this store")
 
     def register(self, trust, challenge):
-        attempt = json.loads(trust)["admission"]["attempt_id"]
-        if not isinstance(attempt, str) or not re.fullmatch(ID, attempt):
-            raise ValueError("invalid attempt ID")
+        attempt = attempt_for(trust, challenge)
         if not re.fullmatch(r"[0-9a-f]{96}", json.loads(challenge)["record_sha384"]):
             raise ValueError("invalid challenge")
         with closing(self.connect()) as db, db:
@@ -168,6 +177,8 @@ class Store:
             return encode(result)
 
     def submit(self, attempt, pack, verify, signer):
+        from snp_verifier import context, event
+
         pack_hash = digest(pack)
         with closing(self.connect()) as db, db:
             # Reserve the write before verification. Concurrent retries and missing
@@ -182,16 +193,20 @@ class Store:
                     raise Conflict("different bundle already archived")
                 return prior_receipt
             verdict = verify(pack, trust, challenge)
-            if verdict.get("status") != "verified_exec":
-                raise Rejected("execution not verified")
-            if (verdict.get("version") != 2 or verdict.get("claim") != "exec_committed"
-                    or verdict.get("identity_scope") != "authorized_workload_attempt"
-                    or not re.fullmatch(r"[0-9a-f]{64}", verdict.get("event_id") or "")
-                    or verdict.get("record_sha384") != json.loads(challenge)["record_sha384"]):
-                raise Rejected("verdict binding mismatch")
+            registered = context(challenge)
+            if registered:
+                event_id = event(pack, registered, verdict)
+            else:
+                if (verdict.get("status") != "verified_exec" or verdict.get("version") != 2
+                        or verdict.get("claim") != "exec_committed"
+                        or verdict.get("identity_scope") != "authorized_workload_attempt"
+                        or not re.fullmatch(r"[0-9a-f]{64}", verdict.get("event_id") or "")
+                        or verdict.get("record_sha384") != json.loads(challenge)["record_sha384"]):
+                    raise Rejected("verdict binding mismatch")
+                event_id = verdict["event_id"]
             wire = encode(verdict)
             statement = {"version": 1, "purpose": "execution-proof.collector.receipt",
-                         "attempt_id": attempt, "event_id": verdict["event_id"],
+                         "attempt_id": attempt, "event_id": event_id,
                          "record_sha384": verdict["record_sha384"], "pack_sha384": pack_hash,
                          "trust_sha384": digest(trust), "challenge_sha384": digest(challenge),
                          "verdict_sha384": digest(wire)}
@@ -332,6 +347,7 @@ def main():
     commands.add_parser("mark-missing").add_argument("attempt")
     service = commands.add_parser("serve")
     service.add_argument("--tls-config", type=Path)
+    service.add_argument("--snp-policy", type=Path)
     backend = service.add_mutually_exclusive_group(required=True)
     backend.add_argument("--runtime", type=Path)
     backend.add_argument("--pod-verifier", action="store_true")
@@ -353,7 +369,12 @@ def main():
             receipt = store.archive_qualification(bounded(args.grant, TRUST_LIMIT), bounded(args.export, PACK_LIMIT), signer)
             print(receipt.decode())
         else:
-            if args.pod_verifier:
+            if args.snp_policy:
+                if args.runtime is None:
+                    parser.error("SNP verification requires a pinned standalone runtime")
+                from snp_verifier import SnpVerifier
+                verify = SnpVerifier(args.runtime, args.manifest, args.snp_policy)
+            elif args.pod_verifier:
                 from pod_verifier import PodVerifier
                 verify = PodVerifier(args.manifest)
             else:

@@ -223,10 +223,14 @@ class Clients(KubernetesClient):
                                   "--format=value(projectNumber)"], deadline).decode().strip()
             image = json.loads(self.gcloud(["compute", "images", "describe", profile["podvm_image"],
                                               "--format=json"], deadline))
-        self.scope = cloud.Scope(*self.cloud, cloud._numeric_id(number))
+        confidential_type = profile.get("gcp_confidential_type", "TDX")
+        self.scope = cloud.Scope(*self.cloud, cloud._numeric_id(number), confidential_type)
+        image_features = {"TDX_CAPABLE"}
+        if confidential_type == "SEV_SNP":
+            image_features = {"UEFI_COMPATIBLE", "SEV_SNP_CAPABLE", "GVNIC", "MULTI_IP_SUBNET"}
         self.image_id = cloud._numeric_id(config["image_id"])
         require(image["status"] == "READY" and cloud._numeric_id(image["id"]) == self.image_id
-                and "TDX_CAPABLE" in {item["type"] for item in image["guestOsFeatures"]},
+                and image_features <= {item["type"] for item in image["guestOsFeatures"]},
                 "compute_image_pin")
 
     def gcloud(self, arguments, deadline):
@@ -256,6 +260,19 @@ class Clients(KubernetesClient):
         require(instance.get("serviceAccounts", []) == [], "stock_caa_service_account")
         return cloud.bind_target(pod, peers, instance, disk, namespace=NAMESPACE, pod_name=name,
                                  expected=expected, image_id=str(self.image_id), scope=self.scope)
+
+    def snp_trust(self, expected, deadline, name):
+        target = self.pod_target(expected, deadline, name)
+        require(target.scope.confidential_type == "SEV_SNP", "snp_deployment_scope")
+        if self.reader is None:
+            identity = json.loads(self.gcloud(["compute", "instances", "get-shielded-identity",
+                                               str(target.instance_id), "--zone", self.scope.zone,
+                                               "--format=json"], deadline))
+        else:
+            identity = self.reader.shielded_identity(target.instance_id, deadline)
+        require(self.pod_target(expected, deadline, name) == target, "snp_target_changed")
+        return {"target": target.receipt(),
+                "trust": cloud.snp_instance_trust(target, document(self.config, "snp_trust_policy"), identity)}
 
     def qualification_target(self, deadline):
         name = self.config["qualification_vm"]
@@ -504,6 +521,98 @@ def worker_pin(client, config, target, deadline):
         pool_worker.check(client, config["worker"], target.node_name, worker, deadline)
     require(worker["metadata"]["uid"] == config["worker"]["uid"]
             and worker["spec"]["providerID"] == config["worker"]["provider_id"], "worker_identity")
+
+def launch_snp(client, config, deadline, *, name, uid):
+    import snp_launch
+
+    require(cloud._matches(cloud._UUID, uid), "pod_identity")
+    pod = read_intent_pod(client, name, deadline)
+    image = client.profile["workload_image"]
+    gated = scheduling_gate(pod, uid, image)
+    inputs = pod_intent_inputs(client, name, pod, gate_open=not gated)
+    policy_bytes = read(config, "snp_trust_policy")
+    policy = json.loads(policy_bytes)
+    require(policy.get("pod_admission") and policy["key_release"]["manifest_sha256"]
+            == inputs["selected_manifest_sha256"], "snp_deployment_scope")
+    keys = ("audience", "authority", "tenant", "launch_policy_sha384", "image_policy_sha384", "profile_sha384")
+    fields = {key: policy[key] for key in keys}
+    fields.update({key: inputs[key] for key in ("container_role", "selected_manifest_sha256", "effective_launch_sha384")})
+    public = read(config, "tenant_public_key", 32)
+    require(list(public) == policy["tenant_public_key"], "authority_tenant_key")
+    with tempfile.TemporaryDirectory() as scratch:
+        def sign(statement):
+            source, signed = Path(scratch) / "statement.json", Path(scratch) / "signed.json"
+            write_json(source, statement)
+            binary(config["intent_signer"], ["tenant-intent", str(source), str(path(config, "tenant_key")),
+                   str(path(config, "tenant_public_key")), str(signed)], deadline)
+            return serial._regular(signed, 64 << 10)
+
+        intent_wire = tenant_intent.issue_once(path(config, "intent_store"), config["intent_cluster_id"],
+            inputs, fields, public, hash384(policy_bytes), config["snp_policy_expires"],
+            config["intent_ttl_seconds"], deadline, sign, normal_namespace="pod-",
+            existing_only=not gated, pod_workload_id=policy["key_release"]["workload_id"])
+    intent = json.loads(intent_wire)
+    directory = path(config, "archive") / intent["statement"]["attempt_id"]
+    directory.mkdir(mode=0o700, exist_ok=True)
+    serial._directory(directory)
+    snp_launch.save_original(directory / "signed-intent.json", intent_wire)
+    destination = archive_delivery.Endpoint(path(config, "collector_tls"))
+    collector_key = snp_launch.collector_public_key(path(config, "collector_public_key"))
+    if gated:
+        node = config["worker"]["name"]
+        worker = json.loads(client.k(["get", "node", node, "-o", "json"], deadline))
+        require(worker["metadata"]["uid"] == config["worker"]["uid"]
+                and worker["spec"]["providerID"] == config["worker"]["provider_id"], "worker_identity")
+        run(worker_command(config, "single_guest", "ready", uid), deadline)
+        patch_gate(client, name, uid, image, deadline,
+                   resource_version=inputs["resource_version"], worker_node=node)
+    wait_for_peer(client, name, uid, deadline)
+    expected = kube.ExpectedPod(uid, inputs["container_name"], inputs["attempt"], image)
+    snapshot = client.snp_trust(expected, deadline, name)
+    original = client.pod_target(expected, deadline, name)
+    require(snapshot["target"] == original.receipt(), "snp_target_changed")
+    trust = snapshot["trust"]
+    # Compare the pinned policy snapshot with the current instances-only projection.
+    installed = json.loads(json.dumps(trust))
+    del installed["platform"]["ak_sha256"], installed["platform"]["instance_id"]
+    require(installed == policy, "snp_deployment_scope")
+    snp_launch.save_original(directory / "target.json", kube.attempt.encode(
+        dict(snapshot["target"], pod_uid=uid)))
+    settings = {"trust": trust, "worker_path": str(path(config, "snp_worker_path")),
+                "worker_sha384": config["snp_worker_sha384"], "capacity": 1,
+                "ttl_seconds": config["intent_ttl_seconds"]}
+    authority_config = directory / "authority.json"
+    authority_store = directory / "authority.sqlite"
+    snp_launch.save_original(authority_config, kube.attempt.encode(settings))
+    authority_args = [str(authority_config), str(path(config, "authority_key")), str(authority_store)]
+    if not authority_store.exists():
+        binary(config["authority"], ["snp-init", *authority_args], deadline)
+
+    def authority(operation, **fields):
+        raw = kube.attempt.encode({"operation": operation, **fields})
+        reply = binary(config["authority"], ["snp-request", *authority_args], deadline, raw)
+        response = json.loads(reply)["result"]
+        require(type(response) is dict, "snp_authority_response")
+        return response
+
+    def read_target(until):
+        return client.pod_target(expected, until, name)
+
+    def read_worker(until):
+        require(read_target(until) == original, "snp_target_changed")
+        worker_pin(client, config, original, until)
+        raw = run(worker_command(config, "readback", "/run/containerd/containerd.sock", uid, image,
+                   "gcp-kata", original.namespace, name, "0"), until, cap=4096)
+        result = cloud.decode_worker_readback(raw)
+        require(cloud._vm_prefix(name) + result.sandbox_id[:8] == original.instance, "worker_podvm_binding")
+        return result
+
+    with heartbeat(config, original, deadline) as finish, serial_config(original, config, deadline) as options, \
+            management_key(config) as key:
+        with snp_launch.Gateway(original, options, read_target) as gateway:
+            return snp_launch.drive(gateway, authority, expected, read_worker, key, trust,
+                read(config, "snp_ak_intermediate", 16384), intent, inputs["effective_spec"].encode(),
+                directory, destination, collector_key, deadline, finish)
 
 
 def launch(client, config, binding, values, deadline, *, name=POD, uid=None, outcome=None):
@@ -758,6 +867,7 @@ def pod_intent_inputs(client, name, pod, *, gate_open=False):
             and re.fullmatch(r"[a-z0-9][a-z0-9._:/-]+@" + DIGEST, image), "pod_image")
     expected_app = expected.pop("containers")[0]
     expected_app["image"] = image
+    snp = client.profile.get("gcp_confidential_type") == "SEV_SNP"
     for field, default in (("resources", {}), ("terminationMessagePath", "/dev/termination-log"),
                            ("terminationMessagePolicy", "File")):
         if field in app:
@@ -786,6 +896,10 @@ def pod_intent_inputs(client, name, pod, *, gate_open=False):
     hostname = f'"HOSTNAME={template["metadata"]["name"]}"'.encode()
     require(wire.count(hostname) == 1, "effective_spec_hostname")
     wire = wire.replace(hostname, f'"HOSTNAME={name}"'.encode())
+    if snp:
+        effective = json.loads(wire)
+        effective["linux"]["seccomp"]["syscalls"][0]["names"].insert(2, "read")
+        wire = kube.attempt.encode(effective)
     return {"context": client.config["context"], "namespace": NAMESPACE, "pod_name": name,
             "pod_uid": meta["uid"], "resource_version": meta["resourceVersion"],
             "container_name": app["name"], "container_role": "application-init", "attempt": 0,
@@ -917,6 +1031,7 @@ def reconcile_pod_intent(client, name, uid, deadline, *, queue=None, before_patc
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("describe-pod", "describe-qualification", "preflight",
+                                          "describe-snp-trust", "launch-snp",
                                           "select-intent-inputs", "issue-intent", "schedule", "launch", "launch-worker", "qualify"))
     parser.add_argument("deployment", type=Path)
     parser.add_argument("operator", type=Path)
@@ -925,20 +1040,26 @@ def main():
     args = parser.parse_args()
     automatic = args.pod_uid is not None
     name = POD if args.pod_name is None else args.pod_name
-    if automatic and args.action not in ("schedule", "launch", "describe-pod"):
-        parser.error("--pod-uid requires schedule, describe-pod or launch")
+    if automatic and args.action not in ("schedule", "launch", "launch-snp", "describe-pod", "describe-snp-trust"):
+        parser.error("--pod-uid requires schedule, launch or a Pod readback action")
+    if args.action in ("describe-snp-trust", "launch-snp") and (not automatic or args.pod_name is None):
+        parser.error("SNP actions require --pod-uid and --pod-name")
     if args.pod_name is not None and not automatic and args.action not in ("select-intent-inputs", "issue-intent"):
         parser.error("--pod-name requires intent selection, issuance or an event UID")
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    if args.action in ("launch", "launch-worker", "qualify"):
+    if args.action in ("launch", "launch-worker", "qualify", "launch-snp"):
         require(serial._LIBC.prctl(4, 0, 0, 0, 0) == 0, "dump_protection")
     profile = read_profile(args.deployment)
+    if profile.get("gcp_confidential_type", "TDX") == "SEV_SNP":
+        require(args.action in ("describe-pod", "describe-snp-trust", "launch-snp"), "snp_launch_controller_required")
+    else:
+        require(args.action not in ("describe-snp-trust", "launch-snp"), "snp_deployment_scope")
     config = json.loads(serial._regular(args.operator.resolve(strict=True), 64 << 10, private=True))
     seconds = config["deadline_seconds"]
     require(type(seconds) is int and 15 <= seconds <= 300, "deadline_seconds")
     deadline = time.monotonic() + seconds
-    if args.action in ("launch", "launch-worker", "qualify"):
+    if args.action in ("launch", "launch-worker", "qualify", "launch-snp"):
         no_swap_guard.verify(config["unit"])
     if args.action == "preflight":
         binding, values = artifacts(config)
@@ -989,6 +1110,12 @@ def main():
             result = queued_launch(client, config, binding, values, deadline, name=name, uid=args.pod_uid)
         else:
             result = controller_attempt(launch, client, config, binding, values, deadline, name=name, uid=args.pod_uid)
+    elif args.action == "launch-snp":
+        result = launch_snp(client, config, deadline, name=name, uid=args.pod_uid)
+    elif args.action == "describe-snp-trust":
+        require(cloud._matches(cloud._UUID, args.pod_uid), "pod_identity")
+        result = client.snp_trust(kube.ExpectedPod(args.pod_uid, "workload", 0,
+                                                 profile["workload_image"]), deadline, name)
     elif args.action == "describe-qualification":
         result = client.qualification_target(deadline).receipt()
     elif args.action == "describe-pod":
@@ -1007,7 +1134,7 @@ def main():
         else:
             result = controller_attempt(qualify, client, config, binding, values, deadline)
     print(json.dumps(result, sort_keys=True))
-    if args.action in ("launch", "qualify") and not result.get("protected_export_available"):
+    if args.action in ("launch", "launch-snp", "qualify") and not result.get("protected_export_available"):
         return 2
     return 0
 

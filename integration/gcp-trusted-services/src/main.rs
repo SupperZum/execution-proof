@@ -19,8 +19,12 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     ensure!(
         (args.len() == 3 && (args[1] == "--check-config" || args[1] == "--check-startup"))
-            || (args.len() == 5 && args[1] == "--serve" && args[3] == "--credential-fd")
-            || (args.len() == 4 && args[1] == "--serve" && args[3] == "--credential-stdin"),
+            || (args.len() == 5
+                && matches!(args[1].as_str(), "--serve" | "--serve-snp")
+                && args[3] == "--credential-fd")
+            || (args.len() == 4
+                && matches!(args[1].as_str(), "--serve" | "--serve-snp")
+                && args[3] == "--credential-stdin"),
         "explicit server mode required"
     );
     let environment = std::env::vars_os().map(|(key, _)| key).collect::<Vec<_>>();
@@ -29,7 +33,13 @@ fn run() -> Result<()> {
     for key in environment {
         unsafe { std::env::remove_var(key) }
     }
-    let inputs = server::load(Path::new(&args[2]))?;
+    let path = Path::new(&args[2]);
+    if args[1] == "--serve-snp" {
+        let inputs = server::snp::load(path)?;
+        let credential = take_credential(&args)?;
+        return actix_web::rt::System::new().block_on(server::snp::serve(inputs, credential));
+    }
+    let inputs = server::load(path)?;
     if args[1] == "--check-config" {
         println!("{{\"status\":\"public_config_checked\",\"production_qualified\":false}}");
         return Ok(());
@@ -39,19 +49,23 @@ fn run() -> Result<()> {
         println!("{{\"status\":\"startup_inputs_checked\",\"production_qualified\":false}}");
         return Ok(());
     }
+    let credential = take_credential(&args)?;
+    actix_web::rt::System::new().block_on(server::serve(inputs, credential))
+}
+
+fn take_credential(args: &[String]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     // SAFETY: this dedicated startup owns the one inherited credential alias and
     // transfers it before any worker/runtime thread exists. It is not a path.
-    let credential = if args[3] == "--credential-stdin" {
-        server::take_credential_stdin()?
+    if args[3] == "--credential-stdin" {
+        server::take_credential_stdin()
     } else {
         let fd: i32 = args[4].parse()?;
         ensure!(
             fd.to_string() == args[4],
             "canonical descriptor hint required"
         );
-        unsafe { server::take_credential_fd(fd) }?
-    };
-    actix_web::rt::System::new().block_on(server::serve(inputs, credential))
+        unsafe { server::take_credential_fd(fd) }
+    }
 }
 fn main() -> std::process::ExitCode {
     std::panic::set_hook(Box::new(|_| {}));

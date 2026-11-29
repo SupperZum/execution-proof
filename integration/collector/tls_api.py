@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 import http.client
 
-from collector import CHALLENGE_LIMIT, ID, PREFIX, TRUST_LIMIT, Conflict, Handler, encode
+from collector import CHALLENGE_LIMIT, ID, PREFIX, TRUST_LIMIT, Conflict, Handler, attempt_for, encode
 
 
 class Endpoint:
@@ -79,7 +79,7 @@ class PrivateHandler(Handler):
                 data = json.loads(raw)
                 trust, challenge = (base64.b64decode(data[k], validate=True) for k in ("trust", "challenge"))
                 if (not 0 < len(trust) <= TRUST_LIMIT or not 0 < len(challenge) <= CHALLENGE_LIMIT
-                        or json.loads(trust)["admission"]["attempt_id"] != attempt):
+                        or attempt_for(trust, challenge) != attempt):
                     return self.reply(400)
                 self.server.store.register(trust, challenge)
         except (TypeError, KeyError, ValueError, RecursionError):

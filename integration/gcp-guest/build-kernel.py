@@ -14,7 +14,8 @@ import zlib
 from pe_measure import covered, measure
 
 
-COMMAND_LINE = "noinitrd console=ttyS0,115200 rdinit=/init panic=1 ip=dhcp quiet loglevel=0"
+SNP_COMMAND_LINE = "console=ttyS0,115200 rdinit=/init panic=1 ip=dhcp quiet loglevel=0"
+COMMAND_LINE = "noinitrd " + SNP_COMMAND_LINE
 CONFIG_OVERRIDES = {
     "CONFIG_INITRAMFS_SOURCE": '"builtin.cpio"',
     "CONFIG_CMDLINE": json.dumps(COMMAND_LINE),
@@ -32,6 +33,17 @@ REQUIRED_CONFIG = dict.fromkeys(
     ),
     "y",
 ) | dict.fromkeys(("CONFIG_MODULES", "CONFIG_BOOT_CONFIG", "CONFIG_LOCALVERSION_AUTO"), "n")
+SNP_CONFIG = dict.fromkeys(
+    (
+        "CONFIG_AMD_MEM_ENCRYPT", "CONFIG_SEV_GUEST",
+        # Early KVM per-CPU memory sharing requires the PAT write-protected
+        # cache mode. x86 PAT depends on MTRR.
+        "CONFIG_MTRR", "CONFIG_X86_PAT",
+        "CONFIG_TCG_TPM", "CONFIG_TCG_TIS", "CONFIG_TCG_CRB", "CONFIG_SECURITY",
+        "CONFIG_SECURITYFS",
+    ),
+    "y",
+) | {"CONFIG_CMDLINE": json.dumps(SNP_COMMAND_LINE)}
 TOOLCHAIN_VERSIONS = {
     "CONFIG_CC_VERSION_TEXT", "CONFIG_GCC_VERSION", "CONFIG_CLANG_VERSION",
     "CONFIG_AS_VERSION", "CONFIG_LD_VERSION", "CONFIG_LLD_VERSION",
@@ -62,10 +74,10 @@ def config_lines(text):
     return values
 
 
-def configure(base, target):
+def configure(base, target, overrides):
     values = config_lines(base)
     lines = base.splitlines()
-    for symbol, value in CONFIG_OVERRIDES.items():
+    for symbol, value in overrides.items():
         line = f"{symbol}={value}"
         if symbol in values:
             lines[values[symbol][0]] = line
@@ -76,9 +88,9 @@ def configure(base, target):
     return {symbol: value for symbol, (_, value) in config_lines(text).items()}
 
 
-def check_config(path, expected):
+def check_config(path, expected, overrides):
     actual = {symbol: value for symbol, (_, value) in config_lines(path.read_text()).items()}
-    for symbol, value in (REQUIRED_CONFIG | CONFIG_OVERRIDES).items():
+    for symbol, value in (REQUIRED_CONFIG | overrides).items():
         if actual.get(symbol) != value:
             raise ValueError(f"resolved kernel config must set {symbol} to {value}")
     for symbol in sorted(expected.keys() - TOOLCHAIN_VERSIONS):
@@ -135,7 +147,8 @@ def build(args):
     shutil.copyfile(initramfs, cpio)
     initramfs_digest = sha384(cpio)
     config_bytes = config.read_bytes()
-    expected = configure(config_bytes.decode("utf-8"), build_dir / ".config")
+    overrides = CONFIG_OVERRIDES | (SNP_CONFIG if args.snp else {})
+    expected = configure(config_bytes.decode("utf-8"), build_dir / ".config", overrides)
 
     env = os.environ.copy()
     env.update(
@@ -151,7 +164,7 @@ def build(args):
     command = ["make", "-C", str(source), f"O={build_dir}", "ARCH=x86_64"]
     with (output / "build.log").open("wb") as log:
         subprocess.run(command + ["olddefconfig"], env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-        check_config(build_dir / ".config", expected)
+        check_config(build_dir / ".config", expected, overrides)
         resolved = (build_dir / ".config").read_bytes()
         subprocess.run(command + [f"-j{args.jobs}", "bzImage"], env=env, stdout=log,
                        stderr=subprocess.STDOUT, check=True)
@@ -179,6 +192,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--snp", action="store_true", help="build in the AMD SNP and Shielded TPM drivers")
     parser.add_argument("--initramfs", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)

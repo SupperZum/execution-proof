@@ -59,6 +59,20 @@ class DeploymentAssetTests(unittest.TestCase):
         self.assertEqual(role["metadata"]["namespace"], "execution-proof")
         self.assertEqual(role["rules"], [{"apiGroups": [""], "resources": ["pods/finalizers"], "verbs": ["update"]}])
 
+    def test_gcp_snp_proof_settings_are_opt_in(self):
+        profile = json.loads((render.ROOT / "deployment.example.json").read_text())
+        image = {"reference": "test.invalid/caa:stock", "digest": "sha256:" + "a" * 64}
+        for confidential_type in ("TDX", "SEV_SNP"):
+            container = {"image": image["reference"] + "@" + image["digest"]}
+            spec = {"serviceAccountName": "cloud-api-adaptor", "containers": [container]}
+            chart = [{"kind": "DaemonSet", "spec": {"template": {"spec": spec}}}]
+            with patch.object(render, "helm", return_value=chart) as helm:
+                render.caa_manifests({**profile, "gcp_confidential_type": confidential_type}, Path("."), image)
+            settings = helm.call_args.args[2]["providerConfigs"]["gcp"]
+            self.assertEqual(settings["GCP_CONFIDENTIAL_TYPE"], confidential_type)
+            self.assertEqual(settings.get("GCP_SNP_EXECUTION_PROOF"),
+                             "true" if confidential_type == "SEV_SNP" else None)
+
     def test_uses_manifest_digest_and_checks_platform(self):
         for architecture in ("amd64", "arm64"):
             with self.subTest(architecture=architecture), tempfile.TemporaryDirectory() as raw:

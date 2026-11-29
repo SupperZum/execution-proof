@@ -5,13 +5,14 @@ from contextlib import closing
 import http.client
 import json
 from pathlib import Path
-import re
 import socket
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from collector import CHALLENGE_LIMIT, DOMAIN, ID, PACK_LIMIT, PREFIX, TRUST_LIMIT, bounded, digest, encode
+from collector import (CHALLENGE_LIMIT, DOMAIN, PACK_LIMIT, PREFIX, TRUST_LIMIT,
+                       Rejected, attempt_for, bounded, digest, encode)
+from snp_verifier import context, event as snp_event
 
 
 class LocalConnection(http.client.HTTPConnection):
@@ -55,13 +56,13 @@ def deliver(directory, socket_path, key):
 
 
 def submit(pack, trust, challenge, socket_path, key):
-    attempt = json.loads(trust)["admission"]["attempt_id"]
-    if not re.fullmatch(ID, attempt):
-        raise ValueError("invalid attempt ID")
-    record = json.loads(pack)["execution"]["record"]
-    if not isinstance(record, list):
-        raise ValueError("expected encoded execution record bytes")
-    event = json.loads(bytes(record))["event_id"]
+    attempt = attempt_for(trust, challenge)
+    registered = context(challenge)
+    if registered is None:
+        record = json.loads(pack)["execution"]["record"]
+        if not isinstance(record, list):
+            raise ValueError("expected encoded execution record bytes")
+        event_id = json.loads(bytes(record))["event_id"]
     # The verifier authenticates the contract's framed record digest against
     # this independently selected challenge. The receipt also binds the full pack.
     record_hash = json.loads(challenge)["record_sha384"]
@@ -79,13 +80,19 @@ def submit(pack, trust, challenge, socket_path, key):
             raise SubmissionError(response.status)
         verdict = response.read(8192)
     result = json.loads(verdict)
-    if (result.get("status"), result.get("claim"), result.get("identity_scope"),
-            result.get("event_id"), result.get("record_sha384")) != (
-            "verified_exec", "exec_committed", "authorized_workload_attempt", event, record_hash):
-        raise ValueError("stored verdict mismatches the submission")
+    if registered:
+        try:
+            event_id = snp_event(pack, registered, result)
+        except Rejected as error:
+            raise ValueError("stored verdict mismatches the SNP submission") from error
+    else:
+        if (result.get("status"), result.get("claim"), result.get("identity_scope"),
+                result.get("event_id"), result.get("record_sha384")) != (
+                "verified_exec", "exec_committed", "authorized_workload_attempt", event_id, record_hash):
+            raise ValueError("stored verdict mismatches the submission")
     verify_receipt(receipt, key, {
         "version": 1, "purpose": "execution-proof.collector.receipt", "attempt_id": attempt,
-        "event_id": event, "record_sha384": record_hash, "pack_sha384": digest(pack),
+        "event_id": event_id, "record_sha384": record_hash, "pack_sha384": digest(pack),
         "trust_sha384": digest(trust), "challenge_sha384": digest(challenge),
         "verdict_sha384": digest(verdict),
     })

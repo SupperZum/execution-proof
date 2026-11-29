@@ -4,10 +4,15 @@ The operator supplies authenticated readbacks and stages the authority and seria
 access. This module has no resource discovery, provisioning, or cleanup calls.
 """
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 import hashlib
 import re
 import time
+
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
 
 import authority_frontend as frontend
 import kubernetes_serial as controller
@@ -60,6 +65,7 @@ class Scope:
     project: str
     zone: str
     number: int
+    confidential_type: str = "TDX"
 
 
 @dataclass(frozen=True)
@@ -81,6 +87,32 @@ class PodTarget:
         value = asdict(self)
         del value["expected"], value["scope"]
         return {**value, "project": self.scope.project, **self.gce_identity()}
+
+
+def snp_instance_trust(target, deployment, identity):
+    require(target.scope.confidential_type == "SEV_SNP"
+            and type(identity) is dict
+            and identity.get("kind") == "compute#shieldedInstanceIdentity", "snp_shielded_identity")
+    signing = _object(identity, "signingKey")
+    require(type(signing.get("ekCert")) is str and type(signing.get("ekPub")) is str,
+            "snp_shielded_ak_missing")
+    cert = x509.load_pem_x509_certificate(signing["ekCert"].encode("ascii"))
+    public = cert.public_key()
+    require(isinstance(public, RSAPublicKey) and public.key_size == 2048, "snp_shielded_ak_type")
+    encoding, form = Encoding.DER, PublicFormat.SubjectPublicKeyInfo
+    readback = load_pem_public_key(signing["ekPub"].encode("ascii"))
+    require(public.public_bytes(encoding, form) == readback.public_bytes(encoding, form),
+            "snp_shielded_ak_binding")
+    trust = deepcopy(deployment)
+    platform = _object(trust, "platform")
+    require("instance_id" not in platform and "ak_sha256" not in platform
+            and platform["project_id"] == target.scope.project
+            and platform["project_number"] == target.scope.number
+            and platform["zone"] == target.scope.zone
+            and type(trust.get("key_release")) is dict, "snp_deployment_scope")
+    platform.update(instance_id=target.instance_id,
+                    ak_sha256=hashlib.sha256(cert.public_bytes(Encoding.DER)).hexdigest())
+    return trust
 
 
 def _vm_prefix(pod_name):
@@ -136,7 +168,19 @@ def bind_target(pod, peer_pods, instance, boot_disk, *, namespace, pod_name, exp
     require(instance.get("name") == name and instance.get("status") == "RUNNING"
             and _compute_link(instance.get("selfLink"), f"instances/{name}", scope)
             and confidential.get("enableConfidentialCompute", True) is True
-            and confidential.get("confidentialInstanceType") == "TDX", "compute_instance")
+            and scope.confidential_type in ("TDX", "SEV_SNP")
+            and confidential.get("confidentialInstanceType") == scope.confidential_type, "compute_instance")
+    if scope.confidential_type == "SEV_SNP":
+        shielded = _object(instance, "shieldedInstanceConfig")
+        require(confidential.get("enableConfidentialCompute") is True
+                and instance.get("cpuPlatform") == "AMD Milan"
+                and all(shielded.get(key) is True for key in (
+                    "enableSecureBoot", "enableVtpm", "enableIntegrityMonitoring")),
+                "compute_snp_shielded")
+        interfaces = instance.get("networkInterfaces")
+        require(type(interfaces) is list and len(interfaces) == 1 and type(interfaces[0]) is dict
+                and interfaces[0].get("nicType") == "GVNIC" and not interfaces[0].get("accessConfigs"),
+                "compute_snp_private_network")
     require(type(boot_disk) is dict and _matches(_DNS_LABEL, boot_disk.get("name"))
             and _compute_link(boot_disk.get("selfLink"), f"disks/{boot_disk['name']}", scope), "compute_disk")
     disks = instance.get("disks")

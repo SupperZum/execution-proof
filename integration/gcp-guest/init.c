@@ -25,6 +25,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -258,11 +259,12 @@ static void capabilities(uint64_t keep) {
     for (unsigned i = 0; i < 2; i++) data[i].effective = data[i].permitted = (uint32_t)(keep >> (32 * i));
     require(!syscall(SYS_capset, &header, data), "capset");
 }
-static void console_profile(void) {
+static int console_profile(void) {
     /* This kernel disables PROC_SYSCTL and forces its compiled command line.
      * Verify that exact profile instead of opening a mutable sysctl interface.
      * Normal kernel console output must stay quiet around binary control frames. */
     static const char expected[] = "noinitrd console=ttyS0,115200 rdinit=/init panic=1 ip=dhcp quiet loglevel=0\n";
+    static const char snp_expected[] = "console=ttyS0,115200 rdinit=/init panic=1 ip=dhcp quiet loglevel=0\n";
     char actual[sizeof(expected)]; size_t used = 0;
     int fd = fd_result(open("/proc/cmdline", O_RDONLY | O_CLOEXEC | O_NOFOLLOW), "console-profile-open");
     for (;;) {
@@ -274,10 +276,32 @@ static void console_profile(void) {
         used += (size_t)count;
     }
     close(fd);
-    validate(used == sizeof(expected) - 1 && !memcmp(actual, expected, used), "console-profile-command-line");
+    int snp = used == sizeof(snp_expected) - 1 && !memcmp(actual, snp_expected, used);
+    validate(snp || (used == sizeof(expected) - 1 && !memcmp(actual, expected, used)),
+             "console-profile-command-line");
     fd = open("/proc/sys/kernel/printk", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0) { close(fd); errno = EINVAL; fail("console-profile-mutable"); }
     require(errno == ENOENT, "console-profile-sysctl");
+    return snp;
+}
+static void write_snp_boot_id(void) {
+    unsigned char boot_id[32];
+    for (size_t offset = 0; offset < sizeof(boot_id);) {
+        ssize_t count = getrandom(boot_id + offset, sizeof(boot_id) - offset, 0);
+        if (count < 0 && errno == EINTR) continue;
+        require(count > 0, "snp-boot-id-random");
+        offset += (size_t)count;
+    }
+    int fd = fd_result(open("/view/run/onb17/snp-boot-id",
+                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0400),
+                       "snp-boot-id-open");
+    for (size_t offset = 0; offset < sizeof(boot_id);) {
+        ssize_t count = write(fd, boot_id + offset, sizeof(boot_id) - offset);
+        if (count < 0 && errno == EINTR) continue;
+        require(count > 0, "snp-boot-id-write");
+        offset += (size_t)count;
+    }
+    require(!close(fd), "snp-boot-id-close");
 }
 /* Sample the child without ever entering a blocking wait. Absolute sleeps
  * keep the same deadline across interruptions and scheduler delays. */
@@ -334,7 +358,7 @@ static _Noreturn void boot(void) {
     require(!unshare(CLONE_NEWNS) && !mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), "private-mount-namespace");
     require(!mkdir("/proc", 0700) || errno == EEXIST, "proc-directory");
     require(!mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "hidepid=2"), "private-proc");
-    console_profile();
+    int snp = console_profile();
     require_filesystems();
     int capability = prctl(PR_CAPBSET_READ, CAP_LAST_CAP + 1, 0, 0, 0);
     if (capability < 0 && errno != EINVAL) fail("known-capability-abi");
@@ -354,6 +378,16 @@ static _Noreturn void boot(void) {
     require(!mkdir("/view/run/onb17/tmp", 0700), "private-temporary-directory");
     require(!mount("proc", "/view/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "hidepid=2"), "role-proc");
     require(!mount("sysfs", "/view/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL), "role-sys");
+    struct stat snp_policy;
+    if (!fstatat(root, "onb17/policy/gcp-snp-role.json", &snp_policy, AT_SYMLINK_NOFOLLOW)) {
+        validate(snp && S_ISREG(snp_policy.st_mode), "snp-policy-leaf");
+        require(!mount("securityfs", "/view/sys/kernel/security", "securityfs",
+                       MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL), "role-securityfs");
+        write_snp_boot_id();
+    } else {
+        require(errno == ENOENT, "snp-policy-leaf");
+        validate(!snp, "snp-policy-leaf");
+    }
     require(!mount("devtmpfs", "/view/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC, "mode=0755"), "role-dev");
     require(!mount("configfs", "/view/sys/kernel/config", "configfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL), "role-tsm");
     event("IMMUTABLE_VIEW_ESTABLISHED", "before-role", 0);

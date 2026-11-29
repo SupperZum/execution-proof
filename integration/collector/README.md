@@ -90,6 +90,29 @@ print(json.dumps({k: actual[k] for k in fields}))
 PYTHON
 ```
 
+## Replay encrypted GCP SNP proofs
+
+Use a separate collector deployment with `serve --runtime "$ROOTFS" --manifest "$MANIFEST" --snp-policy "$POLICY"`.
+Include `gcp-execution-proof-verifier`, `gcp-snp-hardware-verifier` and their
+libraries in the pinned runtime. Put both executable hashes in the runtime
+manifest. The runtime needs mount points at `/proc`, `/dev`, and `/tmp`.
+
+`POLICY` is the deployment's independently provisioned SNP hardware trust
+document with `platform.instance_id` and `platform.ak_sha256` omitted. The
+registrar adds those fields from authenticated Compute and Shielded Identity
+readbacks for the selected PodVM. The collector checks every remaining trust
+field against its deployment policy before starting the offline verifier. Scope
+the mTLS registrar to the attempt IDs it controls.
+
+For SNP, the registered challenge document contains exactly `profile`
+(`onb17.gcp-snp-shielded.v1`), `attempt_id`, `intent_sha384`,
+`record_sha384`, and `appraised_at`. Select the intent digest from the trusted
+signed intent and the record digest and Unix appraisal time from Authority.
+Submit the original SNP pack bytes received from the measured guest. The store
+checks the SNP verdict and commits the pack with the normal signed archival
+receipt. An independent reader uses `verify_download.py --snp-policy "$POLICY"`
+with the independently provisioned trust and challenge to verify the download.
+
 ## Back up and restore
 
 The operator maintains `STATE/collector.sqlite` (original packs, verdicts and receipts), `SPOOL/outbox.sqlite` (pending deliveries), the original signing key and the trusted runtime configuration. For a consistent backup of both databases, pause submissions, the sender and the collector. Set `BACKUP` to a new private directory on backup storage and run the example after both databases have been initialized.

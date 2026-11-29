@@ -36,8 +36,11 @@ def read_json(path):
 
 def read_profile(path):
     profile = read_json(path)
-    require(isinstance(profile, dict) and profile.keys() == FIELDS,
+    require(isinstance(profile, dict)
+            and FIELDS <= profile.keys() <= FIELDS | {"gcp_confidential_type"},
             "deployment fields differ from deployment.example.json")
+    require(profile.get("gcp_confidential_type", "TDX") in ("TDX", "SEV_SNP"),
+            "gcp_confidential_type must be TDX or SEV_SNP")
     for field in FIELDS - {"workload_image", "kubernetes_version"}:
         value = profile[field]
         require(isinstance(value, str) and re.fullmatch(DNS, value)
@@ -108,6 +111,7 @@ def helm(chart, name, values, version):
 def caa_manifests(profile, assets, image, *, namespace_finalizers=False):
     name, tag = image["reference"].rsplit(":", 1)
     repository = f"projects/{profile['project']}"
+    confidential_type = profile.get("gcp_confidential_type", "TDX")
     values = {
         "provider": "gcp",
         "limit": "1",
@@ -118,7 +122,7 @@ def caa_manifests(profile, assets, image, *, namespace_finalizers=False):
             "GCP_PROJECT_ID": profile["project"], "GCP_ZONE": profile["zone"],
             "GCP_NETWORK": f"{repository}/global/networks/{profile['network']}",
             "GCP_SUBNETWORK": profile["subnet"],
-            "GCP_CONFIDENTIAL_TYPE": "TDX", "GCP_MACHINE_TYPE": profile["machine_type"],
+            "GCP_CONFIDENTIAL_TYPE": confidential_type, "GCP_MACHINE_TYPE": profile["machine_type"],
             "GCP_DISK_TYPE": "pd-balanced", "PODVM_IMAGE_NAME": profile["podvm_image"],
             "DISABLECVM": "false", "FORWARDER_PORT": "15150", "PROXY_TIMEOUT": "8m",
             "CACERT_FILE": "/etc/certificates/ca.crt",
@@ -130,6 +134,8 @@ def caa_manifests(profile, assets, image, *, namespace_finalizers=False):
         "webhook": {"enabled": False},
         "kata-deploy": {"enabled": False},
     }
+    if confidential_type == "SEV_SNP":
+        values["providerConfigs"]["gcp"]["GCP_SNP_EXECUTION_PROOF"] = "true"
     objects = helm(assets / "charts/peerpods-0.4.0.tgz", "proof-caa", values,
                    profile["kubernetes_version"])
     daemons = [obj for obj in objects if obj["kind"] == "DaemonSet"]

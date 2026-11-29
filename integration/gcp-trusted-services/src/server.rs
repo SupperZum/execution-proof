@@ -40,6 +40,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub mod snp;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantConfig {
@@ -262,19 +264,7 @@ pub fn load(path: &Path) -> Result<PublicInputs> {
     let verifier = serde_json::from_value(
         serde_json::json!({"dcap_verifier":{"collateral_service":format!("file://{collateral}"),"use_secure_cert":true,"tcb_update_type":"early"}}),
     )?;
-    let certificates = X509::stack_from_pem(&pinned(&config.tls_certificate, 64 << 10)?)?;
-    ensure!(
-        !certificates.is_empty() && certificates.len() <= 8,
-        "TLS certificate chain bound"
-    );
-    ensure!(
-        certificates[0]
-            .subject_alt_names()
-            .is_some_and(|names| names
-                .iter()
-                .any(|name| name.dnsname() == Some(config.server_name.as_str()))),
-        "TLS server SAN mismatch"
-    );
+    let certificates = certificates(&config.tls_certificate, &config.server_name)?;
     Ok(PublicInputs {
         config,
         as_policy,
@@ -283,6 +273,21 @@ pub fn load(path: &Path) -> Result<PublicInputs> {
         verifier,
         certificates,
     })
+}
+
+fn certificates(pin: &FilePin, server_name: &str) -> Result<Vec<X509>> {
+    let certificates = X509::stack_from_pem(&pinned(pin, 64 << 10)?)?;
+    ensure!(
+        !certificates.is_empty() && certificates.len() <= 8,
+        "TLS certificate chain bound"
+    );
+    ensure!(
+        certificates[0]
+            .subject_alt_names()
+            .is_some_and(|names| names.iter().any(|name| name.dnsname() == Some(server_name))),
+        "TLS server SAN mismatch"
+    );
+    Ok(certificates)
 }
 
 /// The inherited descriptor contains only the bounded opaque Google SA JSON.
@@ -507,8 +512,11 @@ fn proof_signers(c: &Config) -> Result<(Ed25519KeyPair, Ed25519KeyPair)> {
     Ok((pair, signer))
 }
 fn tls_inputs(c: &Config, certificates: Vec<X509>) -> Result<SslAcceptorBuilder> {
-    let private =
-        PKey::private_key_from_pem(&operator_file(&c.tls_private_key_path, 16 << 10, true)?)?;
+    tls_with_key(&c.tls_private_key_path, certificates)
+}
+
+fn tls_with_key(path: &Path, certificates: Vec<X509>) -> Result<SslAcceptorBuilder> {
+    let private = PKey::private_key_from_pem(&operator_file(path, 16 << 10, true)?)?;
     ensure!(
         private.id() == openssl::pkey::Id::EC
             && private.ec_key()?.group().curve_name() == Some(openssl::nid::Nid::X9_62_PRIME256V1),

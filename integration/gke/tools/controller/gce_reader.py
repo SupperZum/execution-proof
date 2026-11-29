@@ -10,6 +10,7 @@ from attempt_driver import require
 COMPUTE = "compute.googleapis.com"
 PROJECTS = "cloudresourcemanager.googleapis.com"
 LABEL = re.compile(r"[a-z][a-z0-9-]{0,61}[a-z0-9]|[a-z]")
+NUMBER = re.compile(r"[1-9][0-9]{0,19}")
 
 
 def read(connection, path, headers, limit):
@@ -82,3 +83,9 @@ class GceReader:
         return self._get(COMPUTE,
             f"/compute/v1/projects/{self.project}/zones/{self.zone}/instances/{instance}/serialPort?port=1",
             deadline)["contents"]
+
+    def shielded_identity(self, instance_id, deadline):
+        require(type(instance_id) is int and NUMBER.fullmatch(str(instance_id)), "compute_instance_id")
+        return self._get(COMPUTE,
+            f"/compute/v1/projects/{self.project}/zones/{self.zone}/instances/{instance_id}/getShieldedInstanceIdentity",
+            deadline)

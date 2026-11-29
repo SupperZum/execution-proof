@@ -68,6 +68,37 @@ point, the command exits unsuccessfully and the archive retains the export.
 Their output reports `"retirement": "external"`. The caller owns Pod or VM
 retirement and its absence readbacks.
 
+### Encrypted SNP Pod launch
+
+Select `gcp_confidential_type: SEV_SNP` and the measured encrypted SNP
+image with the early sandbox gateway and a pinned collector key. Register
+the authentic serial-access identity for the PodVM. With CAA's static TLS
+configuration, provision its trust bundle and pin a guest relay certificate
+valid for `podvm-server`. Run the SNP controller
+in the private systemd unit described below for the exact Kubernetes object.
+
+```bash
+python3 -B tools/controller/run.py launch-snp deployment.json snp-operator.json \
+  --pod-name "$POD_NAME" --pod-uid "$POD_UID"
+```
+
+In the operator config, set `snp_trust_policy` to the independently
+provisioned collector policy with the two per-instance fields omitted, and
+`snp_policy_expires` to its Unix expiration. Set `snp_worker_path`,
+`snp_worker_sha384` and `snp_ak_intermediate` to the pinned SNP worker
+and the public Shielded AK issuer certificate in DER format. Use
+`collector_tls` for the attempt-scoped mTLS endpoint and
+`collector_public_key` for the public key pinned by the guest.
+
+The tenant signs the Pod UID in the attempt ID before the controller opens
+the scheduling gate. The controller checks the pending Kata candidate
+against the selected container on the GKE worker. Authority commits the
+Pod admission after authenticated key release and delivery. Both measured
+roles check the receipt against the pending guest nonce. The collector
+replays the original hardware evidence, commits it with its own receipt,
+and returns the receipt for the measured guest to check before Stop.
+The command leaves PodVM retirement to its caller. [SNP collector configuration](../collector/README.md#replay-encrypted-gcp-snp-proofs)
+
 Use a separate user systemd service for each `qualify` and `launch` command.
 Run it with `MemoryAccounting=yes`, `MemorySwapMax=0`, `MemoryZSwapMax=0`,
 `LimitCORE=0` and `KillMode=control-group`. Set `unit` to the exact service

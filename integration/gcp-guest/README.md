@@ -187,6 +187,97 @@ Use `build/podvm/disk/disk.tar.gz` as the disk archive.
 and `kernel/build-receipt.json` with the original boot configuration when
 preparing the signed boot artifacts for that disk.
 
+### Measured SNP startup with a bundled rootfs
+
+Build preparation with `gcp-production-snp` and Kata with
+`gcp-proof-startup,protected-export-gcp-snp`. Include the runtime TSS libraries
+and the device TCTI in the file list along with their ELF dependencies. Generate
+the workload policy using `gcp-build-inputs --snp-workload-policy` and the direct
+Kata RPC policy using `--rpc-policy`. With the TLS relay, keep
+`sandbox_gateway` false for this profile.
+
+Add these three producer leaves as `data`:
+
+| Guest path | Contents |
+| --- | --- |
+| `/onb17/policy/gcp-snp-role.json` | Profile `onb17.gcp-snp-shielded.v1`, `tenant_public_key` as 32 bytes, `intent_audience`, `admission_policy_sha384`, `manifest_sha256`, and `rootfs_inodes` |
+| `/onb17/workload/manifest.json` | Exact bytes hashed by `manifest_sha256` in the role policy and the signed tenant intent |
+| `/onb17/workload/rootfs.erofs` | The selected plaintext EROFS, up to 32 MiB, in the `erofs-utils-1.8.10/4096/extended/plain/single-device/v1` profile |
+
+Set `snp_role_policy_sha384` in the boot configuration to the SHA-384 of the
+role policy. The builder selects the kernel with built-in AMD SEV and TPM
+drivers from this field. This kernel enables x86 PAT and its MTRR dependency
+for the write-protect cache mode used during early KVM per-CPU memory sharing.
+The immutable producer inventory contains the binaries,
+policies, manifest, rootfs, and relay and library dependencies. This profile
+uses the bundled filesystem and signed admission. KBS key delivery and encrypted
+OCI image preparation are separate workflows.
+
+The SNP kernel keeps the measured TCB initramfs built in. For the SNP hardware
+verifier's PCR 9 profile, package the signed kernel inside a signed UKI with the
+same command line and a measured empty external initrd. Qualify the outer EFI
+image and both PCR 9 inputs together. The TDX profile retains its existing EFI
+kernel and command line.
+
+PID 1 creates the SNP boot identifier once per boot in the private role
+tmpfs. Kata reads it before accepting the startup channel and binds it into
+the bootstrap capture. The closed kernel can keep `PROC_SYSCTL` disabled.
+
+Preparation publishes `snp-capsule` on the existing framed control stream and
+reads one request with `launch`, `signed_grant`, and `signed_aggregate`.
+`launch` follows the [SNP startup contract](../../handoff/src/gcp_snp_startup.rs).
+Provide `management_tls_private_key_pem` when the measured configuration
+selects the TLS relay. On `admission_request`, return `signed_authorization`
+for the fresh `guest_nonce`. After both roles finish custody, `ready` permits
+the direct Kata ttRPC flow. The control stream accepts `"stop"` here to close
+the roles without a task, or `"collect"` for an execution attempt. For
+`snp-bootstrap`, supply `signed_receipt`. After `snp-export` or `unproven`,
+send a request with `stop` set to true.
+
+### Measured SNP startup with an encrypted OCI layer
+
+Set `snp_encrypted_rootfs` to `true` and keep the two workload files under
+`/onb17/workload` out of the producer inventory. The measured role policy adds
+an `encrypted` member with `backing_bytes` and `release`. The release policy
+pins the KBS audience, KBS proof public key, workload ID, OCI manifest SHA-256,
+expected EROFS SHA-384, and three-component KBS resource path. Use the same
+release policy in the Authority and in `gcp-trusted-kbs --serve-snp`. The KBS
+resource contains the OCICrypt private options for a single encrypted OCI
+`tar` or `tar+gzip` layer. The signed manifest supplies the public options.
+
+Measure `/onb17/policy/preparation.json` as a `data` leaf with purpose
+`qlad.execution-proof.gcp-snp-preparation-config.v1`. It pins `kbs_addresses`,
+`registry_origin`, `registry_repository`, `registry_addresses`,
+`registry_tls_roots_path`, `signature_artifact_sha256`, and `erofs_builder_path`.
+The usual boot config pins the KBS TLS roots and image policy. Include the
+registry TLS roots and the native EROFS builder as producer leaves.
+
+For the closed guest's kernel DHCP on Compute Engine, import an encrypted SNP
+PodVM image with `UEFI_COMPATIBLE`, `SEV_SNP_CAPABLE`, `GVNIC`, and
+`MULTI_IP_SUBNET`. Put private KBS and registry addresses in the subnet's
+primary IPv4 range. The image feature supplies the subnet mask to the guest
+and enables ARP resolution for peer addresses in that range.
+[Compute Engine image configuration](https://docs.cloud.google.com/vpc/docs/configure-larger-instance-netmask-single)
+
+The guest publishes `snp-key-release` with a hardware capture from preparation.
+The controller submits the capture to Authority with `authorize_key_release`
+and returns an object with the signed `authorization`. Preparation receives
+the resource from the pinned KBS endpoint, verifies the publisher signature,
+decrypts the layer, and checks the config DiffID. Kata receives a sealed EROFS
+descriptor and validates the expected backing and delivery digest before
+opening a task. For encrypted startup, `snp-bootstrap` carries `capture` and
+`delivery`. Include both when calling Authority `accept_bootstrap`.
+
+For an encrypted SNP guest with the early sandbox gateway, the preparation
+config also pins an independent Ed25519 `collector_public_key`. Send the
+management TLS key at `snp-sandbox`, wait for `sandbox-candidate`, then send
+the signed capsule at `snp-capsule`. Preparation checks the capsule's container
+ID, image reference and exact effective spec against the pending
+`CreateContainer`. The signed evidence is published at `snp-export` as
+`export_json_base64`. The collector must verify and durably store those exact
+decoded bytes. The guest checks the collector signature, attempt, event,
+record digest and pack digest before acknowledging the receipt and accepting
+`stop`. [Collector configuration](../collector/README.md#replay-encrypted-gcp-snp-proofs)
 
 ## Test the role loader under QEMU
 

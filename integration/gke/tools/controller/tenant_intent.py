@@ -40,13 +40,17 @@ def verified_statement(wire, public_key):
 
 
 def issue_once(directory, cluster_id, inputs, fields, public_key, q_hash, q_expires, ttl, deadline, sign,
-               *, normal_namespace, existing_only=False, receipt_for=None):
+               *, normal_namespace, existing_only=False, receipt_for=None, pod_workload_id=None):
     serial._directory(directory)
     serial._identifier(cluster_id)
     # The assembler allows 128 ASCII characters. Each generated suffix uses 32.
     require(isinstance(normal_namespace, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", normal_namespace)
             and not normal_namespace.startswith("qexp-"), "intent_normal_namespace")
     require(type(ttl) is int and 1 <= ttl <= 3600, "intent_ttl")
+    if pod_workload_id is not None:
+        require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", inputs["pod_uid"]),
+                "pod_identity")
+        fields = dict(fields, workload_id=pod_workload_id, attempt_id="pod-" + inputs["pod_uid"])
     identity = json.dumps([cluster_id, inputs["namespace"], inputs["pod_uid"],
                            inputs["container_name"], inputs["attempt"]])
     # resourceVersion guards the subsequent patch. A metadata-only update
@@ -72,9 +76,10 @@ def issue_once(directory, cluster_id, inputs, fields, public_key, q_hash, q_expi
             require(not existing_only, "missing_committed_intent")
             cutoff = min(now + ttl, q_expires)
             require(now < cutoff, "tenant_intent_window")
-            expected = dict(fields, purpose="qlad.execution-proof.tenant-intent.v2", version=2,
-                            workload_id=normal_namespace + secrets.token_hex(16),
-                            attempt_id=normal_namespace + secrets.token_hex(16),
+            identifiers = fields if pod_workload_id is not None else dict(fields,
+                workload_id=normal_namespace + secrets.token_hex(16),
+                attempt_id=normal_namespace + secrets.token_hex(16))
+            expected = dict(identifiers, purpose="qlad.execution-proof.tenant-intent.v2", version=2,
                             validity={"not_before": now, "expires": cutoff})
             wire = sign(expected)
             require(verified_statement(wire, public_key) == expected, "intent_signer_result")
@@ -87,10 +92,11 @@ def issue_once(directory, cluster_id, inputs, fields, public_key, q_hash, q_expi
             require(hashlib.sha384(wire).hexdigest() == digest, "intent_receipt_digest")
             statement = verified_statement(wire, public_key)
             require(all(statement[key] == value for key, value in fields.items()), "intent_receipt_fields")
-            for key in ("workload_id", "attempt_id"):
-                value = statement[key]
-                require(value.startswith(normal_namespace) and len(value) > len(normal_namespace)
-                        and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value), "intent_receipt_namespace")
+            if pod_workload_id is None:
+                for key in ("workload_id", "attempt_id"):
+                    value = statement[key]
+                    require(value.startswith(normal_namespace) and len(value) > len(normal_namespace)
+                            and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value), "intent_receipt_namespace")
             window = statement["validity"]
         require(window["not_before"] <= int(time.time()) < window["expires"] <= q_expires,
                 "tenant_intent_window")

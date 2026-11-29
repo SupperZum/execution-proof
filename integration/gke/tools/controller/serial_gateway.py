@@ -682,6 +682,10 @@ class SerialGateway:
         raise error
 
     def wait_control_ready(self):
+        SerialGateway._wait_startup_marker(self)
+        self._public({'control-ready'})
+
+    def _wait_startup_marker(self):
         _require(self._stage == 'startup', 'operation_order')
         until = self._deadline()
         consumed = 0
@@ -702,7 +706,6 @@ class SerialGateway:
             _require(value == {'status': 'IMMUTABLE_VIEW_ESTABLISHED', 'stage': 'before-role', 'errno': 0}
                      and type(value['errno']) is int, 'startup_rejected')
             break
-        self._public({'control-ready'})
 
     def _control_writable(self, until):
         writable = self._io(until, writable=True)

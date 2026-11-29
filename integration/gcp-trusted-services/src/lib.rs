@@ -26,6 +26,8 @@ pub mod gcp_launch_http;
 pub mod gcp_launch_resource;
 #[path = "../../../../trustee-launch-dev/kbs/src/gcp_launch_session.rs"]
 pub mod gcp_launch_session;
+#[path = "../../../../trustee-launch-dev/kbs/src/gcp_snp_key_release.rs"]
+pub mod gcp_snp_key_release;
 pub mod jwe {
     pub use credential_jwe::jwe;
 }

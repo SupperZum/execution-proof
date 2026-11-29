@@ -70,21 +70,21 @@ jobs:
         if: matrix.component == 'guest-preparation' || matrix.component == 'kata-startup'
         with:
           repository: qlad-secure/guest-components
-          ref: 29fdc7cc690338149b6a7c46cbcfca00666302f9
+          ref: a67d75e3c705a5a6b43763d53527d219def44ce4
           path: guest-components-prepared-dev
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         if: matrix.component == 'kata-startup'
         with:
           repository: SupperZum/kata-containers
-          ref: eeff3ecaec51bce8fcf693e3b3db3ea67bbe96fa
+          ref: 1bb4fe1d5d1c405db4318d51906086c0b833729d
           path: kata-launch-dev
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         if: matrix.component == 'trusted-services' || matrix.component == 'trustee-software'
         with:
           repository: SupperZum/trustee
-          ref: bb11be1975817e6826d4f3cab57c292536eaa975
+          ref: 2143109909d0883358e92df4dba9f7a1e683ec36
           path: trustee-launch-dev
           persist-credentials: false
       - name: Record source revisions
@@ -96,15 +96,19 @@ jobs:
       - run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           sudo apt-get update
-          sudo apt-get install -y libseccomp-dev libclang-dev libssl-dev protobuf-compiler
+          sudo apt-get install -y libseccomp-dev libclang-dev libssl-dev libtss2-dev protobuf-compiler
       - if: matrix.component == 'guest-preparation'
         working-directory: guest-components-prepared-dev
         env:
           OPENSSL_STATIC: 1
-        run: cargo build --locked -p confidential-data-hub --no-default-features --features gcp-production --bin gcp-proof-preparation
+        run: |
+          cargo build --locked -p confidential-data-hub --no-default-features --features gcp-production --bin gcp-proof-preparation
+          cargo build --locked -p confidential-data-hub --no-default-features --features gcp-production-snp --bin gcp-proof-preparation
       - if: matrix.component == 'kata-startup'
         working-directory: kata-launch-dev/src/agent
-        run: cargo build --locked --no-default-features --features gcp-proof-startup --bin kata-agent-gcp-proof
+        run: |
+          cargo build --locked --no-default-features --features gcp-proof-startup --bin kata-agent-gcp-proof
+          cargo build --locked --no-default-features --features gcp-proof-startup,protected-export-gcp-snp --bin kata-agent-gcp-proof
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         if: matrix.component == 'kata-startup'
         with:
@@ -121,6 +125,8 @@ jobs:
         run: |
           cargo test --locked -p verifier --no-default-features --features execution-quote-worker --lib gcp_execution_quote_worker::tests
           cargo build --locked -p verifier --no-default-features --features execution-quote-worker --bin gcp-tdx-hardware-verifier
+          cargo build --locked -p verifier --no-default-features --features gcp-snp-verifier --bin gcp-snp-hardware-verifier
+          cargo test --locked -p verifier --no-default-features --features gcp-snp-verifier --lib gcp_snp
       - if: matrix.component == 'trusted-services'
         name: Install the selected Intel QVL development files
         run: |

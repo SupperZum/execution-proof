@@ -115,9 +115,12 @@ def build(args):
     subprocess.run([validator, boot_config, payload / "producer-core.json", *relay_args], check=True)
 
     kernel = output / "kernel"
+    snp = json.loads(config, object_pairs_hook=unique_object).get("snp_role_policy_sha384")
+    profile_args = ["--snp"] if snp is not None else []
     run_script(
         "build-kernel.py", "--source", args.kernel_source, "--config", args.kernel_config,
         "--initramfs", payload / "builtin.cpio", "--output", kernel, "--jobs", str(args.jobs),
+        *profile_args,
     )
     disk = output / "disk"
     run_script("build-disk.py", "--pe", kernel / "bootx64.efi", "--output", disk)

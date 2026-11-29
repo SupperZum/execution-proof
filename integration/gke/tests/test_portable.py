@@ -80,6 +80,23 @@ class ProjectBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(gcp.protocol.AttemptError, "compute_boot_image"):
             self.bind()
 
+    def test_snp_target_requires_shielded_boot_and_private_gvnic(self):
+        self.scope = gcp.Scope(self.scope.project, self.scope.zone, self.scope.number, "SEV_SNP")
+        self.vm.update(confidentialInstanceConfig={"enableConfidentialCompute": True,
+                                                   "confidentialInstanceType": "SEV_SNP"},
+                       cpuPlatform="AMD Milan", networkInterfaces=[{"nicType": "GVNIC"}],
+                       shieldedInstanceConfig={"enableSecureBoot": True, "enableVtpm": True,
+                                               "enableIntegrityMonitoring": True})
+        self.assertEqual(self.bind().instance_id, 456)
+        for key in self.vm["shieldedInstanceConfig"]:
+            self.vm["shieldedInstanceConfig"][key] = False
+            with self.assertRaisesRegex(gcp.protocol.AttemptError, "compute_snp_shielded"):
+                self.bind()
+            self.vm["shieldedInstanceConfig"][key] = True
+        self.vm["networkInterfaces"][0]["accessConfigs"] = [{}]
+        with self.assertRaisesRegex(gcp.protocol.AttemptError, "compute_snp_private_network"):
+            self.bind()
+
     def test_stock_controller_rejects_attached_google_account(self):
         client = operator.Clients.__new__(operator.Clients)
         client.pod = Mock(return_value=self.pod)

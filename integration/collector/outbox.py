@@ -5,7 +5,6 @@ import http.client
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import sys
 import time
@@ -14,7 +13,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from collector import CHALLENGE_LIMIT, ID, PACK_LIMIT, TRUST_LIMIT, Conflict, bounded, digest, encode, private_dir
+from collector import (CHALLENGE_LIMIT, PACK_LIMIT, TRUST_LIMIT, Conflict,
+                       attempt_for, bounded, digest, encode, private_dir)
 from deliver import SubmissionError, submit
 
 
@@ -43,9 +43,7 @@ class Outbox:
         pack = bounded(bundle / "pack.json", PACK_LIMIT)
         trust = bounded(bundle / "trust.json", TRUST_LIMIT)
         challenge = bounded(bundle / "challenge.json", CHALLENGE_LIMIT)
-        attempt = json.loads(trust)["admission"]["attempt_id"]
-        if not re.fullmatch(ID, attempt):
-            raise ValueError("invalid attempt ID")
+        attempt = attempt_for(trust, challenge)
         hashes = digest(pack), digest(trust), digest(challenge)
         with closing(self.connect()) as db, db:
             db.execute("INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,NULL) ON CONFLICT(attempt) DO NOTHING",
