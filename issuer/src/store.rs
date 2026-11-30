@@ -69,19 +69,19 @@ const GCP_JOURNAL_SCHEMA: &str = "CREATE TABLE gcp_journal (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
  bucket TEXT CHECK(bucket IS NULL OR length(bucket) BETWEEN 3 AND 63)
 ) STRICT";
-#[cfg(feature = "gcp")]
+#[cfg(any(feature = "gcp", feature = "azure-snp"))]
 const SNP_SCHEMA: &str = "CREATE TABLE snp_bootstrap (
  challenge_id TEXT PRIMARY KEY REFERENCES challenges(challenge_id),
  context BLOB NOT NULL CHECK(length(context)=48),
  receipt BLOB NOT NULL CHECK(length(receipt) BETWEEN 1 AND 16384)
 ) STRICT";
-#[cfg(feature = "gcp")]
+#[cfg(any(feature = "gcp", feature = "azure-snp"))]
 const SNP_KEY_RELEASE_SCHEMA: &str = "CREATE TABLE snp_key_release (
  challenge_id TEXT PRIMARY KEY REFERENCES challenges(challenge_id),
  context BLOB NOT NULL CHECK(length(context)=48),
  receipt BLOB NOT NULL CHECK(length(receipt) BETWEEN 1 AND 16384)
 ) STRICT";
-#[cfg(feature = "gcp")]
+#[cfg(any(feature = "gcp", feature = "azure-snp"))]
 const SNP_ADMISSION_SCHEMA: &str = "CREATE TABLE snp_admission (
  challenge_id TEXT PRIMARY KEY REFERENCES challenges(challenge_id),
  context BLOB NOT NULL CHECK(length(context)=48),
@@ -102,7 +102,7 @@ const POLICY_SCHEMA: &str = "CREATE TABLE policy_admissions (
 
 #[derive(Clone, Copy)]
 enum StoreProfile {
-    #[cfg(feature = "gcp")]
+    #[cfg(any(feature = "gcp", feature = "azure-snp"))]
     SnpHardware {
         key_release: bool,
         pod_admission: bool,
@@ -118,16 +118,16 @@ enum StoreProfile {
 impl StoreProfile {
     fn version(self) -> i64 {
         match self {
-            #[cfg(feature = "gcp")]
+            #[cfg(any(feature = "gcp", feature = "azure-snp"))]
             Self::SnpHardware {
                 pod_admission: true,
                 ..
             } => 8,
-            #[cfg(feature = "gcp")]
+            #[cfg(any(feature = "gcp", feature = "azure-snp"))]
             Self::SnpHardware {
                 key_release: true, ..
             } => 7,
-            #[cfg(feature = "gcp")]
+            #[cfg(any(feature = "gcp", feature = "azure-snp"))]
             Self::SnpHardware {
                 key_release: false, ..
             } => 6,
@@ -139,7 +139,7 @@ impl StoreProfile {
     }
     fn policy_authority(self) -> Option<[u8; 32]> {
         match self {
-            #[cfg(feature = "gcp")]
+            #[cfg(any(feature = "gcp", feature = "azure-snp"))]
             Self::SnpHardware { .. } => None,
             Self::Legacy => None,
             Self::PolicyAdmission(key) => Some(key),
@@ -149,19 +149,22 @@ impl StoreProfile {
     }
 }
 
-#[cfg(feature = "gcp")]
+#[cfg(any(feature = "gcp", feature = "azure-snp"))]
 #[derive(Clone, Copy)]
 pub(crate) enum SnpArtifact {
+    #[cfg(feature = "gcp")]
     Admission,
     Bootstrap,
+    #[cfg(feature = "gcp")]
     KeyRelease,
 }
 
-#[cfg(feature = "gcp")]
+#[cfg(any(feature = "gcp", feature = "azure-snp"))]
 impl SnpArtifact {
     fn table(self, profile: StoreProfile) -> Result<&'static str, StoreError> {
         match (self, profile) {
             (Self::Bootstrap, StoreProfile::SnpHardware { .. }) => Ok("snp_bootstrap"),
+            #[cfg(feature = "gcp")]
             (
                 Self::Admission,
                 StoreProfile::SnpHardware {
@@ -169,6 +172,7 @@ impl SnpArtifact {
                     ..
                 },
             ) => Ok("snp_admission"),
+            #[cfg(feature = "gcp")]
             (
                 Self::KeyRelease,
                 StoreProfile::SnpHardware {
@@ -425,7 +429,7 @@ impl Store {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(META_SCHEMA)?;
         transaction.execute_batch(RECORD_SCHEMA)?;
-        #[cfg(feature = "gcp")]
+        #[cfg(any(feature = "gcp", feature = "azure-snp"))]
         if let StoreProfile::SnpHardware {
             key_release,
             pod_admission,
@@ -538,7 +542,7 @@ impl Store {
         })
     }
 
-    #[cfg(feature = "gcp")]
+    #[cfg(any(feature = "gcp", feature = "azure-snp"))]
     pub(crate) fn snp_hardware(
         path: &Path,
         identity: &str,
@@ -559,7 +563,7 @@ impl Store {
         }
     }
 
-    #[cfg(feature = "gcp")]
+    #[cfg(any(feature = "gcp", feature = "azure-snp"))]
     pub(crate) fn accept_snp_artifact(
         &self,
         artifact: SnpArtifact,
@@ -597,7 +601,7 @@ impl Store {
         Ok(stored)
     }
 
-    #[cfg(feature = "gcp")]
+    #[cfg(any(feature = "gcp", feature = "azure-snp"))]
     pub(crate) fn snp_artifact(
         &self,
         artifact: SnpArtifact,
@@ -796,7 +800,7 @@ impl Store {
 
     /// Hold the writer lock through a time-sensitive decision. A validity denial
     /// must still commit the observed time before returning to the caller.
-    #[cfg(feature = "gcp")]
+    #[cfg(any(feature = "gcp", feature = "azure-snp"))]
     pub(super) fn with_live_clock<T>(
         &self,
         clock: &dyn IssuerClock,
@@ -1122,7 +1126,7 @@ fn validate_database(
     if profile.policy_authority().is_some() {
         expected_schema.push(("policy_admissions".into(), POLICY_SCHEMA.into()));
     }
-    #[cfg(feature = "gcp")]
+    #[cfg(any(feature = "gcp", feature = "azure-snp"))]
     if let StoreProfile::SnpHardware {
         key_release,
         pod_admission,

@@ -861,39 +861,3 @@ fn resource_part(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
-
-pub(super) fn reserve_bootstrap(
-    store: &store::Store,
-    intent: &VerifiedTenantIntent,
-    signed_intent: &[u8],
-    boot_profile: &str,
-    producer_profile: &str,
-    clock: &dyn IssuerClock,
-    ttl: u64,
-) -> Result<store::ChallengeRecord, Error> {
-    let statement = intent.statement();
-    Ok(store.reserve(
-        &store::ChallengeRecord {
-            challenge: BootstrapChallenge {
-                validity: statement.validity,
-                version: BOOTSTRAP_VERSION,
-                purpose: CHALLENGE_PURPOSE.into(),
-                audience: statement.audience.clone(),
-                authority: statement.authority.clone(),
-                tenant: statement.tenant.clone(),
-                workload_id: statement.workload_id.clone(),
-                attempt_id: statement.attempt_id.clone(),
-                challenge_id: random_id()?,
-                nonce_hex: random_id()?,
-                intent_sha384: intent.digest_sha384().into(),
-                boot_profile_sha384: boot_profile.to_owned(),
-                producer_profile_sha384: producer_profile.to_owned(),
-            },
-            grant_id: format!("grant-{}", random_id()?),
-            signed_intent_json: signed_intent.into(),
-            intent_sha384: intent.digest_sha384().into(),
-        },
-        clock,
-        ttl,
-    )?)
-}

@@ -305,8 +305,18 @@ impl EmbeddedRole {
 /// Perform this fixed immutable closure check before generating recorder keys or
 /// opening any host-reachable listener. No untrusted path or root is accepted.
 pub fn load_embedded(role: Role) -> Result<EmbeddedRole> {
-    let (c_file, c) = fixed_file(CONFIG_PATH, gcp_artifact::MAX_CONFIG_BYTES)?;
-    let (d_file, d) = fixed_file(CORE_PATH, gcp_artifact::MAX_CORE_BYTES)?;
+    load_embedded_traced(role, |_, _| {})
+}
+
+/// Report fixed closure checkpoints without exposing paths, payloads or policy.
+pub fn load_embedded_traced(
+    role: Role,
+    trace: impl Fn(&'static str, Option<i32>),
+) -> Result<EmbeddedRole> {
+    trace("EMBEDDED_CONFIG_OPEN", None);
+    let (c_file, c) = fixed_file_traced(CONFIG_PATH, gcp_artifact::MAX_CONFIG_BYTES, &trace)?;
+    let (d_file, d) = fixed_file_traced(CORE_PATH, gcp_artifact::MAX_CORE_BYTES, &trace)?;
+    trace("EMBEDDED_CONFIG_VALIDATE", None);
     let (config, core) = reject(gcp_artifact::validate_config_core(&c, &d))?;
     let sandbox_gateway = match &config.management_relay {
         Some(relay) => {
@@ -327,13 +337,15 @@ pub fn load_embedded(role: Role) -> Result<EmbeddedRole> {
         return Err(StartupRejected);
     }
     let mut files = vec![c_file, d_file];
+    trace("EMBEDDED_LEAF_CHECK", None);
     for leaf in &core.leaves {
-        let file = open_fixed_file(&leaf.path, leaf.size_bytes)?;
+        let file = open_fixed_file_traced(&leaf.path, leaf.size_bytes, &trace)?;
         if file_hash(&file, leaf.size_bytes)? != leaf.sha384 {
             return Err(StartupRejected);
         }
         files.push(file);
     }
+    trace("EMBEDDED_INVENTORY_CHECK", None);
     verify_inventory(&core)?;
     let own = match role {
         Role::Preparation => &config.cdh_path,
@@ -350,15 +362,20 @@ pub fn load_embedded(role: Role) -> Result<EmbeddedRole> {
             .ok_or(StartupRejected)
     };
     let own_leaf = leaf(own)?;
-    let self_file = reject(File::open("/proc/self/exe"))?;
+    trace("EMBEDDED_SELF_OPEN", None);
+    let self_file = File::open("/proc/self/exe").map_err(|error| {
+        trace("EMBEDDED_SELF_REJECTED", error.raw_os_error());
+        StartupRejected
+    })?;
     let seals = unsafe { libc::fcntl(self_file.as_raw_fd(), libc::F_GET_SEALS) };
     let required = libc::F_SEAL_WRITE
         | libc::F_SEAL_GROW
         | libc::F_SEAL_SHRINK
         | libc::F_SEAL_SEAL
         | libc::F_SEAL_EXEC;
+    trace("EMBEDDED_SELF_CHECK", None);
     if seals < 0 || seals & required != required {
-        readonly_erofs(&self_file)?;
+        readonly_erofs_traced(&self_file, &trace)?;
     }
     if file_hash(&self_file, own_leaf.size_bytes)? != own_leaf.sha384 {
         return Err(StartupRejected);
@@ -420,14 +437,20 @@ fn authenticate_artifacts(
     Ok((binding, artifacts))
 }
 
-fn readonly_erofs(file: &File) -> Result<()> {
+fn readonly_erofs_traced(file: &File, trace: &impl Fn(&'static str, Option<i32>)) -> Result<()> {
     let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
     let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } != 0
         || unsafe { libc::fstatvfs(file.as_raw_fd(), &mut vfs) } != 0
-        || fs.f_type as u64 != 0xe0f5e1e2
-        || vfs.f_flag & libc::ST_RDONLY == 0
     {
+        trace(
+            "EMBEDDED_FS_QUERY_REJECTED",
+            std::io::Error::last_os_error().raw_os_error(),
+        );
+        return Err(StartupRejected);
+    }
+    if fs.f_type as u64 != 0xe0f5e1e2 || vfs.f_flag & libc::ST_RDONLY == 0 {
+        trace("EMBEDDED_FS_POLICY_REJECTED", None);
         return Err(StartupRejected);
     }
     Ok(())
@@ -474,12 +497,16 @@ fn verify_inventory(core: &ProducerCoreV1) -> Result<()> {
     }
     visit("/", 0, &mut 0, core)
 }
-fn open_fixed_file(path: &str, max: u64) -> Result<File> {
+fn open_fixed_file_traced(
+    path: &str,
+    max: u64,
+    trace: &impl Fn(&'static str, Option<i32>),
+) -> Result<File> {
     if !path.starts_with('/') || path.len() > 256 {
         return Err(StartupRejected);
     }
     let mut file = reject(File::open("/"))?;
-    readonly_erofs(&file)?;
+    readonly_erofs_traced(&file, trace)?;
     let parts: Vec<_> = path[1..].split('/').collect();
     for (i, part) in parts.iter().enumerate() {
         if part.is_empty() || *part == "." || *part == ".." {
@@ -497,10 +524,14 @@ fn open_fixed_file(path: &str, max: u64) -> Result<File> {
             };
         let raw = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
         if raw < 0 {
+            trace(
+                "EMBEDDED_PATH_OPEN_REJECTED",
+                std::io::Error::last_os_error().raw_os_error(),
+            );
             return Err(StartupRejected);
         }
         file = unsafe { File::from_raw_fd(raw) };
-        readonly_erofs(&file)?;
+        readonly_erofs_traced(&file, trace)?;
         let meta = reject(file.metadata())?;
         if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             return Err(StartupRejected);
@@ -513,7 +544,14 @@ fn open_fixed_file(path: &str, max: u64) -> Result<File> {
     Ok(file)
 }
 fn fixed_file(path: &str, max: usize) -> Result<(File, Vec<u8>)> {
-    let file = open_fixed_file(path, max as u64)?;
+    fixed_file_traced(path, max, &|_, _| {})
+}
+fn fixed_file_traced(
+    path: &str,
+    max: usize,
+    trace: &impl Fn(&'static str, Option<i32>),
+) -> Result<(File, Vec<u8>)> {
+    let file = open_fixed_file_traced(path, max as u64, trace)?;
     let mut bytes = Vec::new();
     reject((&file).take(max as u64 + 1).read_to_end(&mut bytes))?;
     if bytes.len() > max {

@@ -16,6 +16,8 @@ pub mod admission;
 pub use execution_proof_contract::execution;
 #[cfg(feature = "rootfs-custody")]
 pub use execution_proof_contract::execution_quote;
+#[cfg(all(target_os = "linux", feature = "gcp-startup"))]
+pub mod azure_snp_startup;
 #[cfg(all(target_os = "linux", feature = "rootfs-transfer"))]
 pub mod fd_transport;
 #[cfg(all(target_os = "linux", feature = "gcp-startup"))]

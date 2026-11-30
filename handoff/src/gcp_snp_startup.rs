@@ -55,6 +55,13 @@ pub struct EncryptedRootfsPolicy {
 }
 impl RolePolicy {
     pub fn load(role: &EmbeddedRole) -> Result<Self, StartupRejected> {
+        Self::load_profile(role, PROFILE)
+    }
+
+    pub(crate) fn load_profile(
+        role: &EmbeddedRole,
+        profile: &str,
+    ) -> Result<Self, StartupRejected> {
         if role.config().snp_role_policy_sha384.is_none() {
             return Err(StartupRejected);
         }
@@ -62,7 +69,7 @@ impl RolePolicy {
             &role.read_leaf(SNP_ROLE_POLICY_PATH, MAX_SNP_ROLE_POLICY_BYTES as usize)?,
         )
         .map_err(|_| StartupRejected)?;
-        if policy.profile != PROFILE
+        if policy.profile != profile
             || policy.tenant_public_key == [0; 32]
             || policy.tenant_public_key == role.config().roots.authority_public_key
             || policy.intent_audience.is_empty()
@@ -448,37 +455,20 @@ impl Launch {
         policy: &RolePolicy,
         intent: &VerifiedTenantIntent,
     ) -> Result<GuestAdmissionConfig, StartupRejected> {
+        if self.session.trust.pod_admission.is_some() {
+            return Err(StartupRejected);
+        }
         let config = role.config();
         let trust = &self.session.trust;
-        if trust.pod_admission.is_some() {
-            return Err(StartupRejected);
-        }
-        let challenge = &self.session.challenge.statement;
-        let tenant = intent.statement();
-        let grant = self.expected_grant.as_ref().ok_or(StartupRejected)?;
-        let aggregate = self.expected_aggregate.as_ref().ok_or(StartupRejected)?;
-        let bound = &grant.binding;
-        if bound.authority != tenant.authority
-            || bound.tenant != tenant.tenant
-            || bound.workload_id != tenant.workload_id
-            || bound.container_role != tenant.container_role
-            || bound.attempt_id != tenant.attempt_id
-            || bound.selected_manifest_sha256 != tenant.selected_manifest_sha256
-            || bound.selected_manifest_sha256 != policy.manifest_sha256
-            || bound.effective_launch_sha384 != tenant.effective_launch_sha384
-            || bound.effective_launch_sha384 != sha384(&self.effective_spec)
-            || bound.profile_sha384 != tenant.profile_sha384
-            || bound.launch_policy_sha384 != tenant.launch_policy_sha384
-            || bound.image_policy_sha384 != tenant.image_policy_sha384
-            || bound.challenge_sha384 != challenge.digest_sha384().map_err(|_| StartupRejected)?
-            || aggregate.audience != config.aggregate_audience
-            || aggregate.request.resource_path != config.resource_path
-            || aggregate.request.workflow_id != config.workflow_id
-        {
-            return Err(StartupRejected);
-        }
-        Ok(GuestAdmissionConfig {
-            grant: GrantExpectations {
+        measured_admission(
+            role,
+            policy,
+            intent,
+            &self.session.challenge.statement,
+            &self.effective_spec,
+            self.expected_grant.as_ref().ok_or(StartupRejected)?,
+            self.expected_aggregate.as_ref().ok_or(StartupRejected)?,
+            GrantExpectations {
                 authority_public_key: config.roots.authority_public_key,
                 audience: config.grant_audience.clone(),
                 authority: config.authority.clone(),
@@ -487,16 +477,54 @@ impl Launch {
                 launch_policy_sha384: trust.launch_policy_sha384.clone(),
                 image_policy_sha384: trust.image_policy_sha384.clone(),
             },
-            expected_grant: grant.clone(),
-            aggregate: AggregateExpectations {
-                kbs_proof_public_key: config.roots.kbs_proof_public_key,
-                expected: aggregate.clone(),
-            },
-            audience: config.admission_receipt_audience.clone(),
-            issuer: config.authority.clone(),
-            admission_policy_sha384: policy.admission_policy_sha384.clone(),
-        })
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn measured_admission(
+    role: &EmbeddedRole,
+    policy: &RolePolicy,
+    intent: &VerifiedTenantIntent,
+    challenge: &BootstrapChallenge,
+    effective_spec: &[u8],
+    grant: &LaunchGrant,
+    aggregate: &LaunchPolicyAggregateV1,
+    expected: GrantExpectations,
+) -> Result<GuestAdmissionConfig, StartupRejected> {
+    let config = role.config();
+    let tenant = intent.statement();
+    let bound = &grant.binding;
+    if bound.authority != tenant.authority
+        || bound.tenant != tenant.tenant
+        || bound.workload_id != tenant.workload_id
+        || bound.container_role != tenant.container_role
+        || bound.attempt_id != tenant.attempt_id
+        || bound.selected_manifest_sha256 != tenant.selected_manifest_sha256
+        || bound.selected_manifest_sha256 != policy.manifest_sha256
+        || bound.effective_launch_sha384 != tenant.effective_launch_sha384
+        || bound.effective_launch_sha384 != sha384(effective_spec)
+        || bound.profile_sha384 != tenant.profile_sha384
+        || bound.launch_policy_sha384 != tenant.launch_policy_sha384
+        || bound.image_policy_sha384 != tenant.image_policy_sha384
+        || bound.challenge_sha384 != challenge.digest_sha384().map_err(|_| StartupRejected)?
+        || aggregate.audience != config.aggregate_audience
+        || aggregate.request.resource_path != config.resource_path
+        || aggregate.request.workflow_id != config.workflow_id
+    {
+        return Err(StartupRejected);
+    }
+    Ok(GuestAdmissionConfig {
+        grant: expected,
+        expected_grant: grant.clone(),
+        aggregate: AggregateExpectations {
+            kbs_proof_public_key: config.roots.kbs_proof_public_key,
+            expected: aggregate.clone(),
+        },
+        audience: config.admission_receipt_audience.clone(),
+        issuer: config.authority.clone(),
+        admission_policy_sha384: policy.admission_policy_sha384.clone(),
+    })
 }
 
 #[cfg(test)]

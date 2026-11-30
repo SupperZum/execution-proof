@@ -441,6 +441,22 @@ pub(crate) fn run_snp_worker(
     serde_json::from_slice(&output).map_err(|_| WorkerError::InvalidResponse)
 }
 
+pub(crate) fn run_azure_snp_worker(
+    worker: &TrustedWorker,
+    request: &execution_proof_contract::azure_snp::WorkerRequest<
+        &execution_proof_contract::azure_snp::HardwarePolicy,
+        &str,
+        &[u8],
+    >,
+) -> Result<execution_proof_contract::azure_snp::WorkerResult, WorkerError> {
+    let input = serde_json::to_vec(request).map_err(|_| WorkerError::InvalidRequest)?;
+    if input.len() > 4 << 20 {
+        return Err(WorkerError::TooLarge);
+    }
+    let output = run_bounded(worker, &input, ELAPSED_LIMIT)?;
+    serde_json::from_slice(&output).map_err(|_| WorkerError::InvalidResponse)
+}
+
 pub fn verify_with_worker(
     graph: crate::ValidatedGraph,
     worker: &TrustedWorker,

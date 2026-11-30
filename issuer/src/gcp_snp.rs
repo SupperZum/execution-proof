@@ -1,6 +1,7 @@
 //! Stateful GCP SNP hardware appraisal under an authenticated tenant attempt.
 use crate::{
-    gcp::{reserve_bootstrap, GcpIssuerError},
+    gcp::GcpIssuerError,
+    reserve_bootstrap,
     store::{SnpArtifact, Store},
     Error, IssuerClock, StoreError,
 };

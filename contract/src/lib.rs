@@ -11,6 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fmt;
 
 pub mod admission;
+pub mod azure_snp;
 pub mod bootstrap;
 pub mod credential;
 pub mod execution;

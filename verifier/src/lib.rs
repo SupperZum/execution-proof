@@ -1,6 +1,7 @@
 //! Independent verification of a flat, local execution evidence graph.
 //! Trust inputs and the pinned TDX worker are selected outside the submitted pack.
 
+pub mod azure_snp;
 mod custody;
 pub mod gcp_boot_evidence;
 pub mod gcp_bootstrap_history;
