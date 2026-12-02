@@ -4,6 +4,9 @@
  * Its exact image, kernel and process policy require independent validation.
  */
 #define _GNU_SOURCE
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+#include <dirent.h>
+#endif
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,6 +25,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef ONB17_AZURE_POD_NETWORK
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -56,10 +63,66 @@
 static const unsigned char IDX_MAGIC[16] = "ONB17-TCB-IDX1\0\0";
 static int pid1;
 
-static void event(const char *status, const char *stage, int error) {
-    dprintf(1, "ONB17_PROOF_STARTUP_V1 {\"status\":\"%s\",\"stage\":\"%s\",\"errno\":%d}\n", status, stage, error);
+#define STARTUP_EVENT "ONB17_PROOF_STARTUP_V1 {\"status\":\"%s\",\"stage\":\"%s\",\"errno\":%d}\n"
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+static int azure_kmsg = -1;
+
+static void azure_kernel_log(void) {
+    const char *path = "/dev/kmsg";
+    if (mknod(path, S_IFCHR | 0600, makedev(1, 11)) && errno != EEXIST) return;
+    azure_kmsg = open(path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (azure_kmsg < 0) return;
+    struct stat info;
+    if (fstat(azure_kmsg, &info) || !S_ISCHR(info.st_mode) || info.st_rdev != makedev(1, 11)) {
+        close(azure_kmsg);
+        azure_kmsg = -1;
+        return;
+    }
+    dprintf(azure_kmsg, "<5>ONB17_AZURE_BOOT KMSG_READY\n");
 }
+#endif
+
+static void event(const char *status, const char *stage, int error) {
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    if (azure_kmsg >= 0) dprintf(azure_kmsg, "<5>" STARTUP_EVENT, status, stage, error);
+#endif
+    dprintf(1, STARTUP_EVENT, status, stage, error);
+}
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+static void azure_serial(const char *phase) {
+    if (azure_kmsg >= 0) dprintf(azure_kmsg, "<5>ONB17_AZURE_BOOT %s\n", phase);
+    dprintf(1, "ONB17_AZURE_BOOT %s\n", phase);
+}
+
+static void azure_network_devices(void) {
+    struct stat bus;
+    if (stat("/view/sys/bus/vmbus", &bus) || !S_ISDIR(bus.st_mode)) {
+        azure_serial("VMBUS_ABSENT");
+        return;
+    }
+    azure_serial("VMBUS_PRESENT");
+    DIR *driver = opendir("/view/sys/bus/vmbus/drivers/hv_netvsc");
+    if (!driver) {
+        azure_serial("NETVSC_UNREGISTERED");
+        return;
+    }
+    int bound = 0;
+    for (struct dirent *entry; (entry = readdir(driver));) {
+        const char *name = entry->d_name;
+        if (strlen(name) == 36 && name[8] == '-' && name[13] == '-' &&
+            name[18] == '-' && name[23] == '-') {
+            bound = 1;
+            break;
+        }
+    }
+    closedir(driver);
+    azure_serial(bound ? "NETVSC_BOUND" : "NETVSC_UNBOUND");
+}
+#endif
 static _Noreturn void poweroff(void) {
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    azure_serial("PID1_POWEROFF");
+#endif
     sync();
     reboot(RB_POWER_OFF);
     for (;;) pause();
@@ -263,8 +326,14 @@ static int console_profile(void) {
     /* This kernel disables PROC_SYSCTL and forces its compiled command line.
      * Verify that exact profile instead of opening a mutable sysctl interface.
      * Normal kernel console output must stay quiet around binary control frames. */
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    static const char expected[] =
+        "console=ttyS0,115200 rdinit=/init panic=1 ip=dhcp "
+        "earlycon=uart8250,io,0x3f8,115200n8 printk.devkmsg=on loglevel=7\n";
+#else
     static const char expected[] = "noinitrd console=ttyS0,115200 rdinit=/init panic=1 ip=dhcp quiet loglevel=0\n";
     static const char snp_expected[] = "console=ttyS0,115200 rdinit=/init panic=1 ip=dhcp quiet loglevel=0\n";
+#endif
     char actual[sizeof(expected)]; size_t used = 0;
     int fd = fd_result(open("/proc/cmdline", O_RDONLY | O_CLOEXEC | O_NOFOLLOW), "console-profile-open");
     for (;;) {
@@ -276,9 +345,15 @@ static int console_profile(void) {
         used += (size_t)count;
     }
     close(fd);
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    validate(used == sizeof(expected) - 1 && !memcmp(actual, expected, used),
+             "console-profile-command-line");
+    int snp = 1;
+#else
     int snp = used == sizeof(snp_expected) - 1 && !memcmp(actual, snp_expected, used);
     validate(snp || (used == sizeof(expected) - 1 && !memcmp(actual, expected, used)),
              "console-profile-command-line");
+#endif
     fd = open("/proc/sys/kernel/printk", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0) { close(fd); errno = EINVAL; fail("console-profile-mutable"); }
     require(errno == ENOENT, "console-profile-sysctl");
@@ -344,8 +419,18 @@ static void supervise_child(pid_t child) {
         poweroff();
     }
     event(WIFEXITED(status) && WEXITSTATUS(status) == 0 ? "ROLE_EXITED_ZERO" : "ROLE_FAILED", "after-child", 0);
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    if (azure_kmsg >= 0 && WIFEXITED(status))
+        dprintf(azure_kmsg, "<5>ONB17_AZURE_CHILD EXIT %d\n", WEXITSTATUS(status));
+    if (azure_kmsg >= 0 && WIFSIGNALED(status))
+        dprintf(azure_kmsg, "<5>ONB17_AZURE_CHILD SIGNAL %d\n", WTERMSIG(status));
+#endif
 }
 static _Noreturn void boot(void) {
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    azure_kernel_log();
+    azure_serial("PID1_ENTRY");
+#endif
     clearenv(); umask(077);
     int console = fd_result(open("/dev/console", O_RDWR | O_NOFOLLOW | O_CLOEXEC), "console-open");
     struct stat console_info;
@@ -354,11 +439,17 @@ static _Noreturn void boot(void) {
             major(console_info.st_rdev) == 5 && minor(console_info.st_rdev) == 1, "console-profile");
     for (int fd = 0; fd < 3; fd++) require(dup2(console, fd) == fd && !fcntl(fd, F_SETFD, 0), "console-dup");
     if (console > 2) close(console);
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    azure_serial("PID1_CONSOLE_ATTACHED");
+#endif
     require(!prctl(PR_SET_DUMPABLE, 0, 0, 0, 0), "bootstrap-dumpable");
     require(!unshare(CLONE_NEWNS) && !mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), "private-mount-namespace");
     require(!mkdir("/proc", 0700) || errno == EEXIST, "proc-directory");
     require(!mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "hidepid=2"), "private-proc");
     int snp = console_profile();
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    azure_serial("PID1_KERNEL_PROFILE_VERIFIED");
+#endif
     require_filesystems();
     int capability = prctl(PR_CAPBSET_READ, CAP_LAST_CAP + 1, 0, 0, 0);
     if (capability < 0 && errno != EINVAL) fail("known-capability-abi");
@@ -368,7 +459,13 @@ static _Noreturn void boot(void) {
     int origin = sealed_origin(source, size, expected); close(source);
     int ram_root; int backing = readonly_backing(origin, size, expected, &ram_root);
     int root = erofs_view(backing);
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    azure_serial("PID1_EROFS_VALIDATED");
+#endif
     int executable = preparation_role(root);
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    azure_serial("PID1_ROLE_EXECUTABLE_VALIDATED");
+#endif
     require(!mkdir("/view", 0700) || errno == EEXIST, "role-root-directory");
     require(!syscall(SYS_move_mount, root, "", AT_FDCWD, "/view", MOVE_MOUNT_F_EMPTY_PATH), "attach-erofs");
     require(!mount("tmpfs", "/view/run", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
@@ -378,6 +475,9 @@ static _Noreturn void boot(void) {
     require(!mkdir("/view/run/onb17/tmp", 0700), "private-temporary-directory");
     require(!mount("proc", "/view/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, "hidepid=2"), "role-proc");
     require(!mount("sysfs", "/view/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL), "role-sys");
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    azure_network_devices();
+#endif
     struct stat snp_policy;
     if (!fstatat(root, "onb17/policy/gcp-snp-role.json", &snp_policy, AT_SYMLINK_NOFOLLOW)) {
         validate(snp && S_ISREG(snp_policy.st_mode), "snp-policy-leaf");
@@ -397,6 +497,30 @@ static _Noreturn void boot(void) {
     char watchdog[80];
     snprintf(watchdog, sizeof(watchdog), "ONB17_WATCHDOG_DEADLINE=%lld",
              (long long)start.tv_sec + ROLE_WATCHDOG_SECONDS);
+#ifdef ONB17_AZURE_POD_NETWORK
+    // Only the measured preparation process can connect before the workload exists.
+    // Keep NET_ADMIN out of both preparation and the Kata role.
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    require(listener >= 0, "network-listener");
+    struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = "/view/run/onb17/pod-network.sock" };
+    require(!bind(listener, (struct sockaddr *)&addr, sizeof(addr)) &&
+            !chmod(addr.sun_path, 0600) && !listen(listener, 1), "network-listen");
+    pid_t network = fork(); require(network >= 0, "network-fork");
+    if (!network) {
+        pid1 = 0;
+        require(!prctl(PR_SET_PDEATHSIG, SIGKILL) && getppid() == 1, "network-parent");
+        require(!fchdir(root) && !chroot(".") && !chdir("/") && !setgroups(0, NULL), "network-root");
+        require(!syscall(SYS_close_range, 3U, UINT_MAX, CLOSE_RANGE_CLOEXEC) &&
+                dup2(listener, STDIN_FILENO) == STDIN_FILENO, "network-fds");
+        capabilities((1ULL << CAP_NET_ADMIN) | (1ULL << CAP_NET_RAW) | (1ULL << CAP_SYS_ADMIN));
+        require(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "network-nnp");
+        char *network_args[] = { "/onb17/bin/azure-pod-network", NULL };
+        char *network_env[] = { "LC_ALL=C", "PATH=/usr/sbin:/usr/bin", NULL };
+        execve(network_args[0], network_args, network_env);
+        fail("network-exec");
+    }
+    close(listener);
+#endif
     pid_t child = fork(); require(child >= 0, "fork");
     if (!child) {
         pid1 = 0;
@@ -415,12 +539,22 @@ static _Noreturn void boot(void) {
         validate(getppid() == 1, "role-parent");
         require(!syscall(SYS_close_range, 3U, UINT_MAX, CLOSE_RANGE_CLOEXEC), "role-fds");
         char *args[] = { "/onb17/bin/gcp-proof-preparation", NULL };
-        char *env[] = { "LC_ALL=C", "TMPDIR=/run/onb17/tmp", watchdog, NULL };
+        char *env[] = { "LC_ALL=C", "TMPDIR=/run/onb17/tmp", watchdog,
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+            "ONB17_AZURE_PUBLIC_BOOT_DIAGNOSTICS=1",
+#endif
+            NULL };
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+        azure_serial("PID1_EXEC_PREPARATION");
+#endif
         syscall(SYS_execveat, executable, "", args, env, AT_EMPTY_PATH); fail("child-execveat");
     }
     /* Parent retains private owners, but no remount/ptrace/device authority. */
     capabilities(1ULL << CAP_SYS_BOOT);
     require(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "parent-nnp");
+#ifdef ONB17_AZURE_PUBLIC_SERIAL
+    azure_serial("PID1_WATCHDOG_ARMED");
+#endif
     supervise_child(child);
     close(executable); close(root); close(backing); close(ram_root); close(origin);
     poweroff();

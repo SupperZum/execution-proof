@@ -1,0 +1,24 @@
+[Unit]
+Description=Azure SNP controller for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=onb17-controller
+Group=onb17-controller
+StateDirectory=onb17-controller
+StateDirectoryMode=0700
+RuntimeDirectory=onb17-controller-%i
+RuntimeDirectoryMode=0700
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -B /opt/onb17/integration/azure/compute-attempt.py /etc/onb17/controller/%i.json /var/lib/onb17-controller/%i
+Restart=no
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target

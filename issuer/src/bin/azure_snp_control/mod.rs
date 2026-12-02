@@ -50,6 +50,7 @@ struct ArmReadback {
 
 async fn request_evidence<T: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut TlsStream<T>,
+    diagnostics: bool,
 ) -> Result<([u8; 32], [u8; 32], String)> {
     let exporter =
         stream
@@ -60,12 +61,15 @@ async fn request_evidence<T: AsyncRead + AsyncWrite + Unpin>(
     SystemRandom::new()
         .fill(&mut nonce)
         .map_err(|_| "control entropy unavailable")?;
+    mark(diagnostics, "challenge_sending");
     stream.write_all(&nonce).await?;
     stream.flush().await?;
+    mark(diagnostics, "challenge_sent");
     let size = stream.read_u32().await? as usize;
     if !(1..=MAX_EVIDENCE_JSON_BYTES).contains(&size) {
         return Err("Azure bootstrap evidence size".into());
     }
+    mark(diagnostics, "evidence_length_received");
     let mut evidence = vec![0; size];
     stream.read_exact(&mut evidence).await?;
     Ok((nonce, exporter, String::from_utf8(evidence)?))
@@ -91,7 +95,15 @@ pub(super) fn collect_reference(bridge: &OsStr, arm_readback: &OsStr) -> Result<
     run(None, bridge, arm_readback)
 }
 
+fn mark(enabled: bool, phase: &str) {
+    if enabled {
+        let _ = writeln!(io::stderr().lock(), "AZURE_SNP_CONTROL_STAGE {phase}");
+    }
+}
+
 fn run(config: Option<Config>, bridge: &OsStr, arm_readback: &OsStr) -> Result<()> {
+    let diagnostics = config.is_some();
+    mark(diagnostics, "setup");
     let bridge: Bridge = serde_json::from_slice(&read(bridge, 8 << 10)?)?;
     let readback: ArmReadback = serde_json::from_slice(&read(arm_readback, 8 << 10)?)?;
     readback.vm.validate()?;
@@ -147,21 +159,29 @@ fn run(config: Option<Config>, bridge: &OsStr, arm_readback: &OsStr) -> Result<(
                 }
             };
             drop(listener);
+            mark(diagnostics, "peer_connected");
             let mut tls = timeout(
                 Duration::from_secs(10),
                 TlsAcceptor::from(Arc::new(tls)).accept(socket),
             )
             .await??;
+            mark(diagnostics, "tls_established");
             let before: ArmReadback = serde_json::from_slice(&read(arm_readback, 8 << 10)?)?;
             check_readback(&before, &expected)?;
-            let (nonce, exporter, evidence) =
-                timeout(Duration::from_secs(45), request_evidence(&mut tls)).await??;
+            mark(diagnostics, "arm_before_evidence");
+            let (nonce, exporter, evidence) = timeout(
+                Duration::from_secs(45),
+                request_evidence(&mut tls, diagnostics),
+            )
+            .await??;
+            mark(diagnostics, "guest_evidence_received");
             let appraisal_at = now()?;
             let after: ArmReadback = serde_json::from_slice(&read(arm_readback, 8 << 10)?)?;
             check_readback(&after, &expected)?;
             if after.readback_unix < before.readback_unix {
                 return Err("ARM readback moved backward".into());
             }
+            mark(diagnostics, "arm_after_evidence");
             let (Some(config), Some(worker), Some((controller_socket, controller_uid))) =
                 (config, worker, recipient)
             else {
@@ -192,10 +212,12 @@ fn run(config: Option<Config>, bridge: &OsStr, arm_readback: &OsStr) -> Result<(
                 )
             })
             .await??;
+            mark(diagnostics, "attestation_accepted");
             let mut controller = UnixStream::connect(controller_socket).await?;
             if controller.peer_cred()?.uid() != controller_uid {
                 return Err("unexpected local controller identity".into());
             }
+            mark(diagnostics, "handoff");
             tokio::io::copy_bidirectional(&mut tls, &mut controller).await?;
             Ok(())
         })
@@ -282,7 +304,7 @@ mod tests {
                     let acceptor = acceptor.clone();
                     let task = tokio::spawn(async move {
                         let mut tls = acceptor.accept(server).await.unwrap();
-                        request_evidence(&mut tls)
+                        request_evidence(&mut tls, false)
                             .await
                             .map_err(|error| error.to_string())
                     });

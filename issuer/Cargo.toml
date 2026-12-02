@@ -43,3 +43,13 @@ required-features = ["gcp"]
 name = "azure-snp-authority"
 path = "src/bin/azure-snp-authority.rs"
 required-features = ["azure-snp"]
+
+[[bin]]
+name = "azure-snp-launch"
+path = "src/bin/azure-snp-launch.rs"
+required-features = ["azure-snp"]
+
+[[bin]]
+name = "azure-snp-agent-sign"
+path = "src/bin/azure-snp-agent-sign.rs"
+required-features = ["azure-snp"]

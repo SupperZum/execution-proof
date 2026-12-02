@@ -1,0 +1,24 @@
+[Unit]
+Description=Azure SNP authority for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=onb17-authority
+Group=onb17-authority
+StateDirectory=onb17-authority
+StateDirectoryMode=0700
+RuntimeDirectory=onb17-authority-%i
+RuntimeDirectoryMode=0700
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -B /opt/onb17/integration/azure/authority_service.py /etc/onb17/authority/%i.json
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target

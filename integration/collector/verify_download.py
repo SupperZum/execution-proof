@@ -11,8 +11,12 @@ from deliver import verify_receipt
 from snp_verifier import SnpVerifier, context, event as snp_event
 
 
-def verify(download, runtime, manifest, trust_path, challenge_path, public_key, snp_policy=None):
-    replay = SnpVerifier(runtime, manifest, snp_policy) if snp_policy else Verifier(runtime, manifest)
+def verify(download, runtime, manifest, trust_path, challenge_path, public_key, snp_policy=None, azure_policy=None):
+    if azure_policy:
+        from azure_verifier import AzureVerifier
+        replay = AzureVerifier(runtime, manifest, azure_policy)
+    else:
+        replay = SnpVerifier(runtime, manifest, snp_policy) if snp_policy else Verifier(runtime, manifest)
     return verify_archive(download, trust_path, challenge_path, public_key, replay)
 
 
@@ -57,8 +61,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("download", "runtime", "manifest", "trust", "challenge", "public-key"):
         parser.add_argument("--" + name, required=True, type=Path)
-    parser.add_argument("--snp-policy", type=Path)
+    policies = parser.add_mutually_exclusive_group()
+    policies.add_argument("--snp-policy", type=Path)
+    policies.add_argument("--azure-policy", type=Path)
     args = parser.parse_args()
     result = verify(args.download, args.runtime, args.manifest, args.trust, args.challenge, args.public_key,
-                    args.snp_policy)
+                    args.snp_policy, args.azure_policy)
     print(json.dumps(result, sort_keys=True))

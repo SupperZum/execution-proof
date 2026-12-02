@@ -9,6 +9,46 @@ use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 
 pub const KEY_RELEASE_HTTP_PATH: &str = "/kbs/launch/gcp-snp/v1/key-release";
+pub const AZURE_KEY_RELEASE_HTTP_PATH: &str = "/kbs/launch/azure-snp/v1/key-release";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyReleaseProfile {
+    Gcp,
+    Azure,
+}
+
+impl KeyReleaseProfile {
+    pub fn http_path(self) -> &'static str {
+        match self {
+            Self::Gcp => KEY_RELEASE_HTTP_PATH,
+            Self::Azure => AZURE_KEY_RELEASE_HTTP_PATH,
+        }
+    }
+
+    fn transcript(self, authorization: bool) -> Vec<u8> {
+        let (purpose, profile, version) = match (self, authorization) {
+            (Self::Gcp, true) => (
+                b"gcp-snp-key-release-authorization".as_slice(),
+                PROFILE,
+                VERSION,
+            ),
+            (Self::Gcp, false) => (b"gcp-snp-key-release-delivery".as_slice(), PROFILE, VERSION),
+            (Self::Azure, true) => (
+                b"azure-snp-key-release-authorization".as_slice(),
+                crate::azure_snp::PROFILE,
+                1,
+            ),
+            (Self::Azure, false) => (
+                b"azure-snp-key-release-delivery".as_slice(),
+                crate::azure_snp::PROFILE,
+                1,
+            ),
+        };
+        let mut out = transcript(purpose, version);
+        frame(&mut out, profile.as_bytes());
+        out
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -42,7 +82,7 @@ impl KeyReleasePolicy {
         self.append_to(&mut Vec::new())
     }
 
-    fn append_to(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+    pub(crate) fn append_to(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         for id in [&self.kbs_audience, &self.workload_id] {
             identifier(id)?;
             frame(out, id.as_bytes());
@@ -121,12 +161,15 @@ pub struct KeyReleaseAuthorization {
 
 impl KeyReleaseAuthorization {
     pub fn signing_bytes(&self) -> Result<Vec<u8>, Error> {
+        self.signing_bytes_for(KeyReleaseProfile::Gcp)
+    }
+
+    pub fn signing_bytes_for(&self, profile: KeyReleaseProfile) -> Result<Vec<u8>, Error> {
         self.validity.check_at(self.appraised_at)?;
         if self.report_id == [0; 32] || self.preparation_context_sha384 == [0; 48] {
             return Err(Error::InvalidField);
         }
-        let mut out = transcript(b"gcp-snp-key-release-authorization", VERSION);
-        frame(&mut out, PROFILE.as_bytes());
+        let mut out = profile.transcript(true);
         self.policy.append_to(&mut out)?;
         for id in [
             &self.authority,
@@ -152,7 +195,11 @@ impl KeyReleaseAuthorization {
     }
 
     pub fn digest_sha384(&self) -> Result<String, Error> {
-        Ok(sha384(&self.signing_bytes()?))
+        self.digest_sha384_for(KeyReleaseProfile::Gcp)
+    }
+
+    pub fn digest_sha384_for(&self, profile: KeyReleaseProfile) -> Result<String, Error> {
+        Ok(sha384(&self.signing_bytes_for(profile)?))
     }
 
     pub fn check_task_binding(
@@ -183,6 +230,26 @@ impl KeyReleaseAuthorization {
         policy: &KeyReleasePolicy,
         now: u64,
     ) -> Result<(), Error> {
+        Self::verify_for(
+            KeyReleaseProfile::Gcp,
+            signed,
+            authority_key,
+            authority,
+            tenant,
+            policy,
+            now,
+        )
+    }
+
+    pub fn verify_for(
+        profile: KeyReleaseProfile,
+        signed: &Signed<Self>,
+        authority_key: &[u8; 32],
+        authority: &str,
+        tenant: &str,
+        policy: &KeyReleasePolicy,
+        now: u64,
+    ) -> Result<(), Error> {
         let release = &signed.statement;
         if release.authority != authority || release.tenant != tenant || &release.policy != policy {
             return Err(Error::BindingMismatch);
@@ -191,7 +258,11 @@ impl KeyReleaseAuthorization {
         if release.appraised_at > now {
             return Err(Error::NotYetValid);
         }
-        verify_signature(authority_key, &release.signing_bytes()?, &signed.signature)
+        verify_signature(
+            authority_key,
+            &release.signing_bytes_for(profile)?,
+            &signed.signature,
+        )
     }
 }
 
@@ -205,15 +276,22 @@ pub struct KeyReleaseDelivery {
 
 impl KeyReleaseDelivery {
     pub fn signing_bytes(&self) -> Result<Vec<u8>, Error> {
-        let mut out = transcript(b"gcp-snp-key-release-delivery", VERSION);
-        frame(&mut out, PROFILE.as_bytes());
+        self.signing_bytes_for(KeyReleaseProfile::Gcp)
+    }
+
+    pub fn signing_bytes_for(&self, profile: KeyReleaseProfile) -> Result<Vec<u8>, Error> {
+        let mut out = profile.transcript(false);
         frame(&mut out, &nonzero_hex(&self.authorization_sha384, 48)?);
         frame(&mut out, &nonzero_hex(&self.ciphertext_sha384, 48)?);
         Ok(out)
     }
 
     pub fn digest_sha384(&self) -> Result<String, Error> {
-        Ok(sha384(&self.signing_bytes()?))
+        self.digest_sha384_for(KeyReleaseProfile::Gcp)
+    }
+
+    pub fn digest_sha384_for(&self, profile: KeyReleaseProfile) -> Result<String, Error> {
+        Ok(sha384(&self.signing_bytes_for(profile)?))
     }
 
     pub fn verify(
@@ -221,11 +299,26 @@ impl KeyReleaseDelivery {
         expected: &KeyReleaseAuthorization,
         kbs_key: &[u8; 32],
     ) -> Result<(), Error> {
+        Self::verify_for(KeyReleaseProfile::Gcp, signed, expected, kbs_key)
+    }
+
+    pub fn verify_for(
+        profile: KeyReleaseProfile,
+        signed: &Signed<Self>,
+        expected: &KeyReleaseAuthorization,
+        kbs_key: &[u8; 32],
+    ) -> Result<(), Error> {
         let delivery = &signed.statement;
-        if delivery.authorization_sha384 != expected.digest_sha384()? || *kbs_key == [0; 32] {
+        if delivery.authorization_sha384 != expected.digest_sha384_for(profile)?
+            || *kbs_key == [0; 32]
+        {
             return Err(Error::BindingMismatch);
         }
-        verify_signature(kbs_key, &delivery.signing_bytes()?, &signed.signature)
+        verify_signature(
+            kbs_key,
+            &delivery.signing_bytes_for(profile)?,
+            &signed.signature,
+        )
     }
 }
 
@@ -235,10 +328,19 @@ impl KeyReleaseResponse {
         expected: &KeyReleaseAuthorization,
         kbs_key: &[u8; 32],
     ) -> Result<(), Error> {
+        self.verify_for(KeyReleaseProfile::Gcp, expected, kbs_key)
+    }
+
+    pub fn verify_for(
+        &self,
+        profile: KeyReleaseProfile,
+        expected: &KeyReleaseAuthorization,
+        kbs_key: &[u8; 32],
+    ) -> Result<(), Error> {
         if self.jwe.is_empty() || self.jwe.len() > crate::credential::MAX_CREDENTIAL_JWE_BYTES {
             return Err(Error::TooLarge);
         }
-        KeyReleaseDelivery::verify(&self.receipt, expected, kbs_key)?;
+        KeyReleaseDelivery::verify_for(profile, &self.receipt, expected, kbs_key)?;
         if sha384(&self.jwe) != self.receipt.statement.ciphertext_sha384 {
             return Err(Error::BindingMismatch);
         }
@@ -338,6 +440,23 @@ mod tests {
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
         };
+        // Digests from the GCP v1 contract before the separate Azure domain.
+        assert_eq!(
+            signed.statement.digest_sha384().unwrap(),
+            "9f2424e99aa83a04de6fead0f9e0436b28d1d2ae690d77d5fb9e37e28ed2dd60e9d221daf15fcdda926174870894d4c5"
+        );
+        assert_eq!(
+            sha384(&serde_json::to_vec(&signed).unwrap()),
+            "b57a8fca0994cfa2bf3017f0b9970902be0fa919e478f496729eb169c72f567e3af7ca7a7e43286fc9ef93045bc63f8a"
+        );
+        let delivery = KeyReleaseDelivery {
+            authorization_sha384: signed.statement.digest_sha384().unwrap(),
+            ciphertext_sha384: "77".repeat(48),
+        };
+        assert_eq!(
+            delivery.digest_sha384().unwrap(),
+            "f2553cd6b5048db47b941349e17aa52e16752f1689e5fab4f26e69349bf621a8f7679fd4e4dc529a11b47571c81aa4ac"
+        );
         let public = key.public_key().as_ref().try_into().unwrap();
         let verify = |signed: &Signed<KeyReleaseAuthorization>,
                       tenant: &str,

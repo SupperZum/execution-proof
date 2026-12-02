@@ -15,6 +15,9 @@ def context(challenge):
     value = json.loads(challenge)
     if not isinstance(value, dict):
         raise ValueError("invalid archive context")
+    from azure_verifier import PROFILE as AZURE_PROFILE, context as azure_context
+    if value.get("profile") == AZURE_PROFILE:
+        return azure_context(value)
     if value.get("profile") != PROFILE:
         return None
     if (set(value) != {"profile", "attempt_id", "intent_sha384", "record_sha384", "appraised_at"}
@@ -27,6 +30,9 @@ def context(challenge):
 
 
 def event(pack, registered, verdict):
+    from azure_verifier import PROFILE as AZURE_PROFILE, event as azure_event
+    if registered["profile"] == AZURE_PROFILE:
+        return azure_event(pack, registered, verdict)
     if (verdict.get("status") != "hardware_verified"
             or verdict.get("attempt_id") != registered["attempt_id"]
             or verdict.get("record_sha384") != registered["record_sha384"]
@@ -60,7 +66,7 @@ class SnpVerifier:
 
     def __call__(self, pack, trust, challenge):
         registered = context(challenge)
-        if registered is None:
+        if registered is None or registered["profile"] != PROFILE:
             raise Rejected("SNP archive context required")
         configured = json.loads(trust)
         if not isinstance(configured, dict) or not isinstance(configured.get("platform"), dict):

@@ -1,0 +1,20 @@
+[Unit]
+Description=Azure peer-pod node evidence for %i
+After=containerd.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=onb17-node-evidence
+Group=onb17-node-evidence
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -B /opt/onb17/integration/azure/node_evidence.py /etc/onb17/node-evidence/%i.json
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target

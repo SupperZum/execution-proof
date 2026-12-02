@@ -1,0 +1,24 @@
+[Unit]
+Description=Azure SNP outbox for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=onb17-controller
+Group=onb17-controller
+StateDirectory=onb17-controller
+StateDirectoryMode=0700
+RuntimeDirectory=onb17-outbox-%i
+RuntimeDirectoryMode=0700
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -B /opt/onb17/integration/azure/archive-sender.py /etc/onb17/outbox/%i.json
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target

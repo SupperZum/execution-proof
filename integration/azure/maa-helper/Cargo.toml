@@ -1,0 +1,12 @@
+[package]
+name = "azure-maa-attest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+azure-guest-attestation-sdk = { git = "https://github.com/Azure/azure-guest-attestation-sdk", rev = "9c8344cbeeb2c7ab46c1311e983f254a69ab5eec" }
+libc = "0.2"
+serde_json = "1"
+
+[workspace]

@@ -43,6 +43,8 @@ pub struct RolePolicy {
     pub intent_audience: String,
     pub manifest_sha256: String,
     pub rootfs_inodes: u64,
+    // Absence preserves the original signed Compute and GCP policy leaves.
+    pub azure_pod_network: Option<bool>,
     #[serde(default)]
     pub encrypted: Option<EncryptedRootfsPolicy>,
 }
@@ -69,6 +71,12 @@ impl RolePolicy {
             &role.read_leaf(SNP_ROLE_POLICY_PATH, MAX_SNP_ROLE_POLICY_BYTES as usize)?,
         )
         .map_err(|_| StartupRejected)?;
+        if policy.azure_pod_network.is_some()
+            && (profile != execution_proof_contract::azure_snp::PROFILE
+                || policy.azure_pod_network != Some(true))
+        {
+            return Err(StartupRejected);
+        }
         if policy.profile != profile
             || policy.tenant_public_key == [0; 32]
             || policy.tenant_public_key == role.config().roots.authority_public_key
@@ -99,24 +107,32 @@ impl RolePolicy {
         role: &EmbeddedRole,
         delivery: Option<&Signed<KeyReleaseDelivery>>,
     ) -> Result<MeasuredRootfs, StartupRejected> {
-        if let (Some(encrypted), Some(delivery)) = (&self.encrypted, delivery) {
-            return Ok(MeasuredRootfs {
-                backing: BackingDescriptor {
-                    sha384: decode_hash(&encrypted.release.rootfs_sha384)?,
-                    byte_len: encrypted.backing_bytes,
-                },
-                manifest_sha256: self.manifest_sha256.clone(),
-                inodes: self.rootfs_inodes,
-                delivery_sha384: Some(
-                    delivery
-                        .statement
-                        .digest_sha384()
-                        .map_err(|_| StartupRejected)?,
-                ),
-            });
-        }
-        if self.encrypted.is_some() || delivery.is_some() {
-            return Err(StartupRejected);
+        let delivery = delivery
+            .map(|delivery| delivery.statement.digest_sha384())
+            .transpose()
+            .map_err(|_| StartupRejected)?;
+        self.rootfs_with_delivery(role, delivery)
+    }
+
+    pub(crate) fn rootfs_with_delivery(
+        &self,
+        role: &EmbeddedRole,
+        delivery: Option<String>,
+    ) -> Result<MeasuredRootfs, StartupRejected> {
+        match (&self.encrypted, delivery) {
+            (Some(encrypted), Some(delivery)) => {
+                return Ok(MeasuredRootfs {
+                    backing: BackingDescriptor {
+                        sha384: decode_hash(&encrypted.release.rootfs_sha384)?,
+                        byte_len: encrypted.backing_bytes,
+                    },
+                    manifest_sha256: self.manifest_sha256.clone(),
+                    inodes: self.rootfs_inodes,
+                    delivery_sha384: Some(delivery),
+                });
+            }
+            (None, None) => {}
+            _ => return Err(StartupRejected),
         }
         let manifest = role.read_leaf(SNP_WORKLOAD_MANIFEST_PATH, 4096)?;
         if hex(digest(&SHA256, &manifest).as_ref()) != self.manifest_sha256 {

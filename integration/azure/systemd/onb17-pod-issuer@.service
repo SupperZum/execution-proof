@@ -1,0 +1,24 @@
+[Unit]
+Description=Azure SNP tenant enrollment for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=onb17-pod-issuer
+Group=onb17-pod-issuer
+StateDirectory=onb17-pod-issuer
+StateDirectoryMode=0700
+RuntimeDirectory=onb17-pod-issuer-%i
+RuntimeDirectoryMode=0700
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -B /opt/onb17/integration/azure/pod_issuer.py /etc/onb17/pod-issuer/%i.json
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target

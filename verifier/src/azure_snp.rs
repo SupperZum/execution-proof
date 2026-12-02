@@ -7,12 +7,15 @@ use crate::{
 };
 use execution_proof_contract::{
     azure_snp::{
-        control_report_data, verify_challenge, BootstrapCapture, BootstrapReceipt,
-        ExecutionCapture, HardwarePolicy, WorkerRequest, WorkerResult, WORKER_PURPOSE,
+        control_report_data,
+        key_release::{Evidence, PreparationCapture},
+        verify_challenge, BootstrapCapture, BootstrapReceipt, ExecutionCapture, HardwarePolicy,
+        WorkerRequest, WorkerResult, WORKER_PURPOSE,
     },
     bootstrap::{
         verify_tenant_intent, BootstrapChallenge, TenantIntentExpectations, VerifiedTenantIntent,
     },
+    gcp_snp::key_release::{KeyReleaseAuthorization, KeyReleasePolicy},
     Signed,
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +33,8 @@ pub struct Trust {
     pub image_policy_sha384: String,
     pub hardware: HardwarePolicy,
     pub amd_crl_der: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_release: Option<KeyReleasePolicy>,
 }
 
 impl Trust {
@@ -38,6 +43,11 @@ impl Trust {
             || self.authority_public_key == [0; 32]
             || self.tenant_public_key == [0; 32]
             || !(1..=64 * 1024).contains(&self.amd_crl_der.len())
+            || self.key_release.as_ref().is_some_and(|policy| {
+                policy.validate().is_err()
+                    || [self.authority_public_key, self.tenant_public_key]
+                        .contains(&policy.kbs_proof_public_key)
+            })
         {
             return Err(Error::BackendUnavailable("azure_snp_trust"));
         }
@@ -58,6 +68,33 @@ impl Trust {
         {
             return Err(Error::Invalid("azure_snp_intent_policy"));
         }
+        if let Some(policy) = &self.key_release {
+            policy
+                .check_intent(&intent)
+                .map_err(|_| Error::Invalid("azure_snp_release_intent"))?;
+        }
+        Ok(intent)
+    }
+
+    fn verify_attempt(
+        &self,
+        signed_intent: &[u8],
+        challenge: &Signed<BootstrapChallenge>,
+        appraisal_at: u64,
+    ) -> Result<VerifiedTenantIntent, Error> {
+        let intent = self.verify_intent(signed_intent)?;
+        let producer = self
+            .hardware
+            .producer_sha384()
+            .map_err(|_| Error::BackendUnavailable("azure_snp_hardware_policy"))?;
+        verify_challenge(
+            challenge,
+            &self.authority_public_key,
+            &intent,
+            &producer,
+            appraisal_at,
+        )
+        .map_err(|_| Error::Invalid("azure_snp_challenge"))?;
         Ok(intent)
     }
 }
@@ -72,19 +109,10 @@ pub fn appraise(
     appraisal_at: u64,
     worker: &TrustedWorker,
 ) -> Result<BootstrapReceipt, Error> {
-    let intent = trust.verify_intent(signed_intent)?;
-    let producer = trust
-        .hardware
-        .producer_sha384()
-        .map_err(|_| Error::BackendUnavailable("azure_snp_hardware_policy"))?;
-    verify_challenge(
-        challenge,
-        &trust.authority_public_key,
-        &intent,
-        &producer,
-        appraisal_at,
-    )
-    .map_err(|_| Error::Invalid("azure_snp_challenge"))?;
+    trust.verify_attempt(signed_intent, challenge, appraisal_at)?;
+    if trust.key_release.is_some() != capture.key_release.is_some() {
+        return Err(Error::Invalid("azure_snp_recorder_profile"));
+    }
     if [trust.authority_public_key, trust.tenant_public_key].contains(&capture.recorder_public_key)
     {
         return Err(Error::Invalid("azure_snp_recorder_key"));
@@ -95,6 +123,51 @@ pub fn appraise(
     let report_id = appraise_hardware(trust, &capture.evidence_json, data, appraisal_at, worker)?;
     BootstrapReceipt::new(&challenge.statement, capture, report_id, appraisal_at)
         .map_err(|_| Error::Invalid("azure_snp_receipt"))
+}
+
+/// Reconstruct an authorization from independently appraised preparation evidence.
+pub fn appraise_preparation(
+    trust: &Trust,
+    signed_intent: &[u8],
+    challenge: &Signed<BootstrapChallenge>,
+    capture: &PreparationCapture,
+    appraisal_at: u64,
+    worker: &TrustedWorker,
+) -> Result<KeyReleaseAuthorization, Error> {
+    let intent = trust.verify_attempt(signed_intent, challenge, appraisal_at)?;
+    let challenge = &challenge.statement;
+    let policy = trust
+        .key_release
+        .as_ref()
+        .ok_or(Error::Invalid("azure_snp_release_disabled"))?;
+    if !(1..=execution_proof_contract::azure_snp::MAX_EVIDENCE_JSON_BYTES)
+        .contains(&capture.evidence_json.len())
+    {
+        return Err(Error::Invalid("azure_snp_preparation_evidence"));
+    }
+    let data = capture
+        .report_data(challenge, policy)
+        .map_err(|_| Error::Invalid("azure_snp_preparation_binding"))?;
+    let report_id = appraise_hardware(trust, &capture.evidence_json, data, appraisal_at, worker)?;
+    let context = capture
+        .context(challenge, policy, &report_id)
+        .map_err(|_| Error::Invalid("azure_snp_preparation_context"))?;
+    Ok(KeyReleaseAuthorization {
+        policy: policy.clone(),
+        authority: trust.authority.clone(),
+        tenant: trust.tenant.clone(),
+        attempt_id: challenge.attempt_id.clone(),
+        intent_sha384: intent.digest_sha384().into(),
+        challenge_sha384: challenge
+            .digest_sha384()
+            .map_err(|_| Error::Invalid("azure_snp_challenge"))?,
+        keywrap_sha384: capture.keywrap_sha384.clone(),
+        boot_id: capture.boot_id.clone(),
+        report_id,
+        preparation_context_sha384: context,
+        validity: challenge.validity,
+        appraised_at: appraisal_at,
+    })
 }
 
 fn appraise_hardware(
@@ -187,6 +260,7 @@ pub struct ExecutionReplay<'a> {
     pub bootstrap: &'a BootstrapCapture,
     pub receipt: &'a Signed<BootstrapReceipt>,
     pub execution: &'a ExecutionCapture,
+    pub key_release: Option<&'a Evidence>,
 }
 
 /// Replay the registration, the signed kernel record, and a second quote
@@ -221,6 +295,38 @@ pub fn replay_execution(
         || record.candidate_spec_sha384 != intent.statement().effective_launch_sha384
     {
         return Err(Error::Invalid("azure_snp_execution_binding"));
+    }
+    match (&trust.key_release, pack.key_release) {
+        (None, None) => {}
+        (Some(policy), Some(evidence)) => {
+            let proof = &evidence.proof;
+            let binding = proof
+                .verify(
+                    &trust.authority_public_key,
+                    policy,
+                    &intent,
+                    &pack.challenge.statement,
+                    receipt.appraised_at,
+                )
+                .map_err(|_| Error::Invalid("azure_snp_release_proof"))?;
+            proof
+                .verify_recorder(&binding, pack.bootstrap, &receipt.report_id)
+                .map_err(|_| Error::Invalid("azure_snp_release_recorder"))?;
+            let prepared = appraise_preparation(
+                trust,
+                pack.signed_intent,
+                pack.challenge,
+                &evidence.preparation,
+                proof.authorization.statement.appraised_at,
+                worker,
+            )?;
+            if prepared != proof.authorization.statement
+                || record.image_sha384 != policy.rootfs_sha384
+            {
+                return Err(Error::Invalid("azure_snp_encrypted_rootfs"));
+            }
+        }
+        _ => return Err(Error::Invalid("azure_snp_release_profile")),
     }
     let data = pack
         .execution

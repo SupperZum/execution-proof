@@ -2,7 +2,7 @@ use super::{certificates, operator_file, tls_with_key, Deadline, FilePin};
 use crate::gcp_snp_key_release;
 use actix_web::{web, App, HttpServer};
 use anyhow::{anyhow, ensure, Result};
-use execution_proof_contract::gcp_snp::key_release::KeyReleasePolicy;
+use execution_proof_contract::gcp_snp::key_release::{KeyReleasePolicy, KeyReleaseProfile};
 use openssl::ssl::SslAcceptorBuilder;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::Deserialize;
@@ -32,15 +32,20 @@ struct Config {
 
 pub struct Inputs {
     config: Config,
+    profile: KeyReleaseProfile,
     signer: Ed25519KeyPair,
     tls: SslAcceptorBuilder,
 }
 
 pub fn load(path: &Path) -> Result<Inputs> {
     let c: Config = serde_json::from_slice(&operator_file(path, 64 << 10, false)?)?;
+    let profile = match c.purpose.as_str() {
+        "qlad.execution-proof.gcp-snp-key-service.v1" => KeyReleaseProfile::Gcp,
+        "qlad.execution-proof.azure-snp-key-service.v1" => KeyReleaseProfile::Azure,
+        _ => return Err(anyhow!("SNP key service profile rejected")),
+    };
     ensure!(
         c.version == 1
-            && c.purpose == "qlad.execution-proof.gcp-snp-key-service.v1"
             && c.listen.is_ipv4()
             && !c.listen.ip().is_unspecified()
             && !c.listen.ip().is_multicast()
@@ -61,6 +66,7 @@ pub fn load(path: &Path) -> Result<Inputs> {
     )?;
     Ok(Inputs {
         config: c,
+        profile,
         signer,
         tls,
     })
@@ -69,7 +75,9 @@ pub fn load(path: &Path) -> Result<Inputs> {
 pub async fn serve(inputs: Inputs, secret: Zeroizing<Vec<u8>>) -> Result<()> {
     let c = inputs.config;
     let _deadline = Deadline::new(c.lifetime_seconds);
-    let service = web::Data::new(gcp_snp_key_release::KeyService::new(
+    let profile = inputs.profile;
+    let service = web::Data::new(gcp_snp_key_release::KeyService::new_for(
+        profile,
         gcp_snp_key_release::Config {
             authority_key: c.authority_key,
             authority: c.authority,
@@ -82,7 +90,10 @@ pub async fn serve(inputs: Inputs, secret: Zeroizing<Vec<u8>>) -> Result<()> {
     HttpServer::new(move || {
         App::new()
             .app_data(service.clone())
-            .configure(gcp_snp_key_release::configure)
+            .configure(match profile {
+                KeyReleaseProfile::Gcp => gcp_snp_key_release::configure,
+                KeyReleaseProfile::Azure => gcp_snp_key_release::configure_azure,
+            })
     })
     .workers(1)
     .backlog(16)

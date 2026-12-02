@@ -1,0 +1,23 @@
+name: Azure SNP
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  azure:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install TPM and test dependencies
+        run: sudo apt-get update && sudo apt-get install -y libtss2-dev libssl-dev python3-cryptography
+      - name: Check Azure and default feature sets
+        run: |
+          cargo test --locked -p execution-proof-handoff --features gcp-startup --lib azure_snp_startup
+          cargo test --locked -p execution-proof-issuer --features azure-snp
+          cargo check --locked -p execution-proof-issuer --no-default-features
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/azure-tenant-signer"
+          cargo build --locked --manifest-path integration/gke/tools/prototype-signer/Cargo.toml
+          AZURE_TENANT_SIGNER="$CARGO_TARGET_DIR/debug/onb17-prototype-statement-signer" /usr/bin/python3 -B -m unittest discover -s integration/azure
+      - name: Build the measured MAA client
+        run: cargo build --locked --manifest-path integration/azure/maa-helper/Cargo.toml

@@ -12,6 +12,16 @@ use std::{fs::File, time::Duration};
 pub const SOCKET: &str = "/run/onb17/kata-sandbox.sock";
 pub const ARGUMENT: &str = "--gcp-sandbox-gateway";
 
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct PodAlias {
+    pub sandbox_id: String,
+    pub uid: String,
+    pub name: String,
+    pub namespace: String,
+    pub container_name: String,
+}
+
 /// Bind carries exactly one sealed public FD containing the signed plan's
 /// effective spec. The other commands carry no descriptors.
 #[derive(Serialize, Deserialize)]
@@ -20,6 +30,11 @@ pub enum ParentCommand {
     Bind {
         container_id: String,
         image_ref: String,
+    },
+    BindAzurePod {
+        container_id: String,
+        image_ref: String,
+        pod: PodAlias,
     },
     Attach,
     /// Release the application exit after the host acknowledges publication.

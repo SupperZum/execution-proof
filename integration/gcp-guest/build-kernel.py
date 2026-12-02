@@ -15,6 +15,10 @@ from pe_measure import covered, measure
 
 
 SNP_COMMAND_LINE = "console=ttyS0,115200 rdinit=/init panic=1 ip=dhcp quiet loglevel=0"
+AZURE_PUBLIC_COMMAND_LINE = (
+    "console=ttyS0,115200 rdinit=/init panic=1 ip=dhcp "
+    "earlycon=uart8250,io,0x3f8,115200n8 printk.devkmsg=on loglevel=7"
+)
 COMMAND_LINE = "noinitrd " + SNP_COMMAND_LINE
 CONFIG_OVERRIDES = {
     "CONFIG_INITRAMFS_SOURCE": '"builtin.cpio"',
@@ -148,6 +152,8 @@ def build(args):
     initramfs_digest = sha384(cpio)
     config_bytes = config.read_bytes()
     overrides = CONFIG_OVERRIDES | (SNP_CONFIG if args.snp else {})
+    if args.azure_public_serial:
+        overrides["CONFIG_CMDLINE"] = json.dumps(AZURE_PUBLIC_COMMAND_LINE)
     expected = configure(config_bytes.decode("utf-8"), build_dir / ".config", overrides)
 
     env = os.environ.copy()
@@ -185,6 +191,8 @@ def build(args):
         "pe_authenticode_sha384": measured["authenticode_sha384"],
         "pe_bytes": len(image),
     }
+    if args.azure_public_serial:
+        receipt["azure_public_serial"] = {"kernel_command_line": AZURE_PUBLIC_COMMAND_LINE}
     (output / "build-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
@@ -193,12 +201,16 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--snp", action="store_true", help="build in the AMD SNP and Shielded TPM drivers")
+    parser.add_argument("--azure-public-serial", action="store_true",
+                        help="compile the Azure public qualification console profile")
     parser.add_argument("--initramfs", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.azure_public_serial and not args.snp:
+        parser.error("the Azure public serial profile requires the SNP kernel")
     try:
         build(args)
     except subprocess.CalledProcessError as error:

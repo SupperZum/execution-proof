@@ -117,6 +117,10 @@ def build(args):
     kernel = output / "kernel"
     snp = json.loads(config, object_pairs_hook=unique_object).get("snp_role_policy_sha384")
     profile_args = ["--snp"] if snp is not None else []
+    if args.azure_public_serial:
+        if not snp or not (leaves / "onb17/policy/azure-control.json").is_file():
+            raise ValueError("Azure public diagnostics require private Azure control inputs")
+        profile_args.append("--azure-public-serial")
     run_script(
         "build-kernel.py", "--source", args.kernel_source, "--config", args.kernel_config,
         "--initramfs", payload / "builtin.cpio", "--output", kernel, "--jobs", str(args.jobs),
@@ -137,6 +141,7 @@ def main():
     parser.add_argument("--erofs-tools", type=Path, required=True)
     parser.add_argument("--kernel-source", type=Path, required=True)
     parser.add_argument("--kernel-config", type=Path, default=HERE / "gcp-tdx.defconfig")
+    parser.add_argument("--azure-public-serial", action="store_true")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--output", type=Path, required=True, help="new build output directory")
     args = parser.parse_args()

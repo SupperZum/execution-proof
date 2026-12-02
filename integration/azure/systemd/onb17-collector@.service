@@ -1,0 +1,24 @@
+[Unit]
+Description=Azure SNP collector for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=onb17-collector
+Group=onb17-collector
+StateDirectory=onb17-collector
+StateDirectoryMode=0700
+RuntimeDirectory=onb17-collector-%i
+RuntimeDirectoryMode=0700
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -B /opt/onb17/integration/azure/journal_collector.py /etc/onb17/collector/%i.json
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target

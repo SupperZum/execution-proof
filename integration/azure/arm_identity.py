@@ -73,11 +73,11 @@ def _bounded_json(opener, url, headers, limit):
     return json.loads(data)
 
 
-def _managed_session(client_id):
+def _managed_session(client_id, resource=ARM):
     # Neither the link-local token request nor the ARM token follows redirects
     # or passes through an environment-configured proxy.
     opener = build_opener(ProxyHandler({}), _NoRedirect())
-    parameters = {"api-version": "2018-02-01", "resource": ARM}
+    parameters = {"api-version": "2018-02-01", "resource": resource}
     if client_id:
         parameters["client_id"] = uuid_text(client_id)
     identity = _bounded_json(

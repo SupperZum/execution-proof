@@ -1,0 +1,24 @@
+[Unit]
+Description=Azure SNP verifier for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=onb17-verifier
+Group=onb17-verifier
+StateDirectory=onb17-verifier
+StateDirectoryMode=0700
+RuntimeDirectory=onb17-verifier-%i
+RuntimeDirectoryMode=0700
+UMask=0077
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ExecStart=/usr/bin/python3 -B /opt/onb17/integration/azure/registration_service.py /etc/onb17/verifier/%i.json
+Restart=on-failure
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target

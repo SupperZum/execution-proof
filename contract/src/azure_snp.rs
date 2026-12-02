@@ -9,6 +9,8 @@ use crate::{
 use ring::digest::{digest, SHA384};
 use serde::{Deserialize, Serialize};
 
+pub mod key_release;
+
 const VERSION: u16 = 1;
 pub const PROFILE: &str = "qlad.execution-proof.azure-snp-vtpm.v1";
 
@@ -109,13 +111,29 @@ pub fn bootstrap_report_data(
     challenge: &BootstrapChallenge,
     recorder_public_key: &[u8; 32],
 ) -> Result<[u8; 48], Error> {
+    recorder_report_data(challenge, recorder_public_key, None)
+}
+
+pub fn recorder_report_data(
+    challenge: &BootstrapChallenge,
+    recorder_public_key: &[u8; 32],
+    release: Option<&key_release::RecorderBinding>,
+) -> Result<[u8; 48], Error> {
     if *recorder_public_key == [0; 32] {
         return Err(Error::InvalidField);
     }
-    let mut bytes = transcript(b"azure-snp-bootstrap-quote", VERSION);
+    let purpose: &[u8] = if release.is_some() {
+        b"azure-snp-encrypted-bootstrap-quote"
+    } else {
+        b"azure-snp-bootstrap-quote"
+    };
+    let mut bytes = transcript(purpose, VERSION);
     frame(&mut bytes, PROFILE.as_bytes());
     frame(&mut bytes, &hex_bytes(&challenge.digest_sha384()?, 48)?);
     frame(&mut bytes, recorder_public_key);
+    if let Some(release) = release {
+        release.append_to(&mut bytes)?;
+    }
     let data = digest(&SHA384, &bytes);
     let mut result = [0; 48];
     result.copy_from_slice(data.as_ref());
@@ -219,6 +237,8 @@ pub struct BootstrapCapture {
     /// The original evidence JSON bytes are hashed without reserialization.
     pub evidence_json: String,
     pub possession_signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_release: Option<key_release::RecorderBinding>,
 }
 
 impl BootstrapCapture {
@@ -226,7 +246,11 @@ impl BootstrapCapture {
         if !(1..=MAX_EVIDENCE_JSON_BYTES).contains(&self.evidence_json.len()) {
             return Err(Error::InvalidField);
         }
-        let data = bootstrap_report_data(challenge, &self.recorder_public_key)?;
+        let data = recorder_report_data(
+            challenge,
+            &self.recorder_public_key,
+            self.key_release.as_ref(),
+        )?;
         let hash = digest(&SHA384, self.evidence_json.as_bytes());
         let mut evidence_sha384 = [0; 48];
         evidence_sha384.copy_from_slice(hash.as_ref());
@@ -239,7 +263,11 @@ impl BootstrapCapture {
             &self.signing_bytes(challenge)?,
             &self.possession_signature,
         )?;
-        bootstrap_report_data(challenge, &self.recorder_public_key)
+        recorder_report_data(
+            challenge,
+            &self.recorder_public_key,
+            self.key_release.as_ref(),
+        )
     }
 }
 
@@ -356,6 +384,8 @@ pub struct HardwarePack {
     pub bootstrap: BootstrapCapture,
     pub receipt: Signed<BootstrapReceipt>,
     pub execution: ExecutionCapture,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_release: Option<key_release::Evidence>,
 }
 
 #[cfg(test)]
@@ -442,6 +472,7 @@ mod tests {
             recorder_public_key: public,
             evidence_json: "{}".into(),
             possession_signature: String::new(),
+            key_release: None,
         };
         capture.possession_signature = hex(key
             .sign(&capture.signing_bytes(&challenge).unwrap())
@@ -488,6 +519,7 @@ mod tests {
             recorder_public_key: key.public_key().as_ref().try_into().unwrap(),
             evidence_json: "{}".into(),
             possession_signature: String::new(),
+            key_release: None,
         };
         let receipt = BootstrapReceipt::new(&challenge, &capture, [8; 32], 12).unwrap();
         let mut execution = ExecutionCapture {

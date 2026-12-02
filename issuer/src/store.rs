@@ -155,7 +155,6 @@ pub(crate) enum SnpArtifact {
     #[cfg(feature = "gcp")]
     Admission,
     Bootstrap,
-    #[cfg(feature = "gcp")]
     KeyRelease,
 }
 
@@ -172,7 +171,6 @@ impl SnpArtifact {
                     ..
                 },
             ) => Ok("snp_admission"),
-            #[cfg(feature = "gcp")]
             (
                 Self::KeyRelease,
                 StoreProfile::SnpHardware {

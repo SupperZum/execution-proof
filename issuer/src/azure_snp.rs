@@ -1,25 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Stateful Azure SNP recorder registration for authorized tenant attempts.
 
+pub mod signing;
+use signing::SigningKey;
+
 use crate::{
     reserve_bootstrap,
     store::{SnpArtifact, Store},
     Error, IssuerClock, StoreError,
 };
 use execution_proof_contract::{
-    azure_snp::{BootstrapCapture, BootstrapReceipt, PROFILE},
+    azure_snp::{
+        key_release::{verify_authorization, PreparationCapture, Proof},
+        BootstrapCapture, BootstrapReceipt, PROFILE,
+    },
     bootstrap::BootstrapChallenge,
+    gcp_snp::key_release::{KeyReleaseAuthorization, KeyReleaseProfile},
     Signed,
 };
 use execution_proof_verifier::{
-    azure_snp::{appraise, Trust},
+    azure_snp::{appraise, appraise_preparation, Trust},
     worker::TrustedWorker,
     VerificationError,
 };
-use ring::{
-    digest::{digest, SHA384},
-    signature::{Ed25519KeyPair, KeyPair},
-};
+use ring::digest::{digest, SHA384};
+#[cfg(test)]
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -71,7 +77,7 @@ impl From<execution_proof_contract::Error> for RegistrationError {
 pub struct Authority<'a> {
     config: Config,
     producer_sha384: String,
-    signer: Ed25519KeyPair,
+    signer: SigningKey,
     worker: TrustedWorker,
     store: Store,
     clock: &'a dyn IssuerClock,
@@ -82,12 +88,13 @@ impl<'a> Authority<'a> {
         path: &Path,
         initialize: bool,
         config: Config,
-        signer: Ed25519KeyPair,
+        signer: impl Into<SigningKey>,
         clock: &'a dyn IssuerClock,
     ) -> Result<Self, RegistrationError> {
+        let signer = signer.into();
         let trust = &config.trust;
         let producer_sha384 = trust.hardware.producer_sha384()?;
-        if signer.public_key().as_ref() != trust.authority_public_key
+        if signer.public_key() != trust.authority_public_key
             || !(1..=crate::MAX_AUTHORIZATION_TTL_SECS).contains(&config.ttl_seconds)
         {
             return Err(Error::InvalidConfiguration.into());
@@ -107,7 +114,7 @@ impl<'a> Authority<'a> {
             config.capacity,
             clock,
             initialize,
-            false,
+            config.trust.key_release.is_some(),
             false,
         )?;
         Ok(Self {
@@ -124,7 +131,7 @@ impl<'a> Authority<'a> {
         &self,
         statement: BootstrapChallenge,
     ) -> Result<Signed<BootstrapChallenge>, Error> {
-        let signature = crate::hex(self.signer.sign(&statement.signing_bytes()?).as_ref());
+        let signature = crate::hex(&self.signer.sign(&statement.signing_bytes()?)?);
         Ok(Signed {
             statement,
             signature,
@@ -151,10 +158,83 @@ impl<'a> Authority<'a> {
         Ok(self.challenge(saved.challenge)?)
     }
 
+    pub fn authorize_key_release(
+        &self,
+        id: &str,
+        capture: &PreparationCapture,
+    ) -> Result<Signed<KeyReleaseAuthorization>, RegistrationError> {
+        let reservation = self.store.challenge(id)?;
+        let challenge = self.challenge(reservation.challenge)?;
+        let appraised_at = self.store.with_live_clock(self.clock, |now| {
+            challenge.statement.validity.check_at(now)?;
+            Ok(now)
+        })?;
+        let candidate = appraise_preparation(
+            &self.config.trust,
+            &reservation.signed_intent_json,
+            &challenge,
+            capture,
+            appraised_at,
+            &self.worker,
+        )
+        .map_err(RegistrationError::Appraisal)?;
+        let profile = KeyReleaseProfile::Azure;
+        let signature = crate::hex(
+            self.signer
+                .sign(&candidate.signing_bytes_for(profile)?)?
+                .as_ref(),
+        );
+        let bytes = serde_json::to_vec(&Signed {
+            statement: &candidate,
+            signature,
+        })
+        .map_err(|_| Error::InvalidRequest)?;
+        let stored = self.store.accept_snp_artifact(
+            SnpArtifact::KeyRelease,
+            id,
+            &candidate.preparation_context_sha384,
+            &bytes,
+            self.clock,
+        )?;
+        let signed: Signed<KeyReleaseAuthorization> =
+            serde_json::from_slice(&stored).map_err(|_| StoreError::Corrupt)?;
+        let trust = &self.config.trust;
+        let intent = trust
+            .verify_intent(&reservation.signed_intent_json)
+            .map_err(RegistrationError::Appraisal)?;
+        let now = self.store.with_live_clock(self.clock, Ok)?;
+        verify_authorization(
+            &signed,
+            &trust.authority_public_key,
+            &candidate.policy,
+            &intent,
+            &challenge.statement,
+            now,
+        )
+        .map_err(|_| StoreError::Corrupt)?;
+        if (KeyReleaseAuthorization {
+            appraised_at: signed.statement.appraised_at,
+            ..candidate
+        }) != signed.statement
+        {
+            return Err(StoreError::Corrupt.into());
+        }
+        Ok(signed)
+    }
+
     pub fn accept(
         &self,
         challenge_id: &str,
         capture: &BootstrapCapture,
+    ) -> Result<Signed<BootstrapReceipt>, RegistrationError> {
+        self.accept_with_release(challenge_id, capture, None)
+    }
+
+    pub fn accept_with_release(
+        &self,
+        challenge_id: &str,
+        capture: &BootstrapCapture,
+        proof: Option<&Proof>,
     ) -> Result<Signed<BootstrapReceipt>, RegistrationError> {
         let reservation = self.store.challenge(challenge_id)?;
         let challenge = self.challenge(reservation.challenge)?;
@@ -162,15 +242,55 @@ impl<'a> Authority<'a> {
             challenge.statement.validity.check_at(now)?;
             Ok(now)
         })?;
+        let trust = &self.config.trust;
+        let invalid_release =
+            || RegistrationError::Appraisal(VerificationError::Invalid("azure_snp_release_proof"));
+        let release = match (&trust.key_release, proof) {
+            (None, None) => None,
+            (Some(policy), Some(proof)) => {
+                let retained: Signed<KeyReleaseAuthorization> = serde_json::from_slice(
+                    &self
+                        .store
+                        .snp_artifact(SnpArtifact::KeyRelease, challenge_id)?,
+                )
+                .map_err(|_| StoreError::Corrupt)?;
+                if retained.statement != proof.authorization.statement
+                    || retained.signature != proof.authorization.signature
+                {
+                    return Err(invalid_release());
+                }
+                let intent = trust
+                    .verify_intent(&reservation.signed_intent_json)
+                    .map_err(RegistrationError::Appraisal)?;
+                let binding = proof
+                    .verify(
+                        &trust.authority_public_key,
+                        policy,
+                        &intent,
+                        &challenge.statement,
+                        appraised_at,
+                    )
+                    .map_err(|_| invalid_release())?;
+                Some((proof, binding))
+            }
+            _ => return Err(invalid_release()),
+        };
         match self
             .store
             .snp_artifact(SnpArtifact::Bootstrap, challenge_id)
         {
-            Ok(bytes) => return self.retained_receipt(&bytes, &challenge, capture, appraised_at),
+            Ok(bytes) => {
+                let saved = self.retained_receipt(&bytes, &challenge, capture, appraised_at)?;
+                if let Some((proof, binding)) = release {
+                    proof
+                        .verify_recorder(&binding, capture, &saved.statement.report_id)
+                        .map_err(|_| invalid_release())?;
+                }
+                return Ok(saved);
+            }
             Err(StoreError::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
-        let trust = &self.config.trust;
         let statement = appraise(
             trust,
             &reservation.signed_intent_json,
@@ -180,10 +300,15 @@ impl<'a> Authority<'a> {
             &self.worker,
         )
         .map_err(RegistrationError::Appraisal)?;
+        if let Some((proof, binding)) = release {
+            proof
+                .verify_recorder(&binding, capture, &statement.report_id)
+                .map_err(|_| invalid_release())?;
+        }
         let mut binding = statement.clone();
         binding.appraised_at = challenge.statement.validity.not_before;
         let digest = digest(&SHA384, &binding.signing_bytes()?);
-        let signature = crate::hex(self.signer.sign(&statement.signing_bytes()?).as_ref());
+        let signature = crate::hex(&self.signer.sign(&statement.signing_bytes()?)?);
         let bytes = serde_json::to_vec(&Signed {
             statement,
             signature,
@@ -293,6 +418,7 @@ mod tests {
                 maa: None,
             },
             amd_crl_der: vec![1],
+            key_release: None,
         };
         let intent = TenantIntent {
             version: TENANT_INTENT_VERSION,
@@ -338,6 +464,7 @@ mod tests {
             recorder_public_key: recorder_key.public_key().as_ref().try_into().unwrap(),
             evidence_json: "{}".into(),
             possession_signature: String::new(),
+            key_release: None,
         };
         let sign_capture = |capture: &mut BootstrapCapture| {
             capture.possession_signature = crate::hex(
@@ -366,6 +493,7 @@ mod tests {
             authority
                 .signer
                 .sign(&statement.signing_bytes().unwrap())
+                .unwrap()
                 .as_ref(),
         );
         let receipt = Signed {

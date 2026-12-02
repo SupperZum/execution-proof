@@ -347,7 +347,9 @@ def main():
     commands.add_parser("mark-missing").add_argument("attempt")
     service = commands.add_parser("serve")
     service.add_argument("--tls-config", type=Path)
-    service.add_argument("--snp-policy", type=Path)
+    policies = service.add_mutually_exclusive_group()
+    policies.add_argument("--snp-policy", type=Path)
+    policies.add_argument("--azure-policy", type=Path)
     backend = service.add_mutually_exclusive_group(required=True)
     backend.add_argument("--runtime", type=Path)
     backend.add_argument("--pod-verifier", action="store_true")
@@ -369,7 +371,12 @@ def main():
             receipt = store.archive_qualification(bounded(args.grant, TRUST_LIMIT), bounded(args.export, PACK_LIMIT), signer)
             print(receipt.decode())
         else:
-            if args.snp_policy:
+            if args.azure_policy:
+                if args.runtime is None:
+                    parser.error("Azure verification requires a pinned standalone runtime")
+                from azure_verifier import AzureVerifier
+                verify = AzureVerifier(args.runtime, args.manifest, args.azure_policy)
+            elif args.snp_policy:
                 if args.runtime is None:
                     parser.error("SNP verification requires a pinned standalone runtime")
                 from snp_verifier import SnpVerifier

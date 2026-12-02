@@ -33,6 +33,9 @@ def main():
     p.add_argument('--crypto-archive', type=Path, required=True)
     p.add_argument('--crypto-includes', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--azure-public-serial', action='store_true')
+    p.add_argument('--azure-pod-network', action='store_true',
+                   help='start the one-shot VXLAN setup service from the measured rootfs')
     a = p.parse_args()
     archive, includes, output = a.crypto_archive.resolve(), a.crypto_includes.resolve(), a.output.resolve()
     if not archive.is_file() or not (includes / 'x86_64-linux-gnu/openssl/opensslconf.h').is_file():
@@ -41,6 +44,8 @@ def main():
     command = ['/usr/bin/cc', '-static', '-no-pie', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror',
                '-Wno-deprecated-declarations', '-Wl,-z,noexecstack', '-Wl,-z,relro', '-Wl,-z,now',
                '-I' + str(includes), '-I' + str(includes / 'x86_64-linux-gnu'),
+               *(['-DONB17_AZURE_PUBLIC_SERIAL'] if a.azure_public_serial else []),
+               *(['-DONB17_AZURE_POD_NETWORK'] if a.azure_pod_network else []),
                str(HERE / 'init.c'), str(archive), '-ldl', '-pthread', '-o', str(output / 'init')]
     with (output / 'build.log').open('wb') as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=120, check=False)

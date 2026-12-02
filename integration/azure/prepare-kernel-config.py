@@ -19,17 +19,23 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--peer-pods", action="store_true", help="include the single-NIC VXLAN data path")
     args = parser.parse_args()
+    required = BUILTIN + ((
+        "FILE_LOCKING", "NET_NS", "NET_CORE", "INET", "VXLAN", "VETH", "BRIDGE",
+        "NETFILTER", "NETFILTER_ADVANCED", "NETFILTER_XTABLES", "NF_CONNTRACK",
+        "NETFILTER_XTABLES_LEGACY", "IP_NF_IPTABLES", "IP_NF_IPTABLES_LEGACY", "IP_NF_RAW", "NETFILTER_XT_MATCH_COMMENT", "NETFILTER_XT_TARGET_NOTRACK",
+    ) if args.peer_pods else ())
     source = args.source.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="azure-kconfig-") as work:
         config = Path(work) / ".config"
         shutil.copyfile(args.base, config)
-        settings = [item for flag in BUILTIN for item in ("--enable", flag)]
+        settings = [item for flag in required for item in ("--enable", flag)]
         subprocess.run([source / "scripts/config", "--file", config, *settings], check=True)
         subprocess.run(["make", "-C", source, f"O={work}", "ARCH=x86_64", "olddefconfig"], check=True)
         resolved = config.read_text()
         lines = set(resolved.splitlines())
-        missing = [flag for flag in BUILTIN if f"CONFIG_{flag}=y" not in lines]
+        missing = [flag for flag in required if f"CONFIG_{flag}=y" not in lines]
         if missing:
             parser.error(f"required kernel features were not resolved: {', '.join(missing)}")
         with args.output.open("x") as output:
