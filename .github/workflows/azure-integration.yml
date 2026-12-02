@@ -21,3 +21,72 @@ jobs:
           AZURE_TENANT_SIGNER="$CARGO_TARGET_DIR/debug/onb17-prototype-statement-signer" /usr/bin/python3 -B -m unittest discover -s integration/azure
       - name: Build the measured MAA client
         run: cargo build --locked --manifest-path integration/azure/maa-helper/Cargo.toml
+
+  components:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: execution-proof-prototype
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: qlad-secure/guest-components
+          ref: 322cb67da3112ef250e6ef4d8492569227c04a15
+          path: guest-components-prepared-dev
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: SupperZum/kata-containers
+          ref: b2e129812ad69de0a72acb96af5ce78488e4ed54
+          path: kata-launch-dev
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: SupperZum/trustee
+          ref: 83a8f0681f2a999ca091dc6b1012371febd6630d
+          path: trustee-launch-dev
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: qlad-secure/cloud-api-adaptor
+          ref: 3dd8c2df457e4b8305602417ee6b4db001f102ff
+          path: cloud-api-adaptor
+          persist-credentials: false
+      - name: Install component build dependencies
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev libseccomp-dev libssl-dev libtss2-dev protobuf-compiler
+      - name: Build Azure guest preparation
+        working-directory: guest-components-prepared-dev
+        run: cargo +1.99.1 build --locked -p confidential-data-hub --no-default-features --features azure-snp-production --bin gcp-proof-preparation
+      - name: Build the Azure Kata agent
+        working-directory: kata-launch-dev/src/agent
+        run: cargo +1.99.1 build --locked -p kata-agent --no-default-features --features azure-snp-proof-startup --bin kata-agent-gcp-proof --bin kata-azure-compute-rpc
+      - name: Install Intel quote verification libraries
+        run: |
+          curl -fsSL https://download.01.org/intel-sgx/sgx_repo/ubuntu/intel-sgx-deb.key -o intel.key
+          echo '74b07f9b16370924ead15d88bedfd472eaffe7ae52a8104986bea8278f5178fe1a4794d0d931ec9c5fa034be4e44a82b  intel.key' | sha384sum -c -
+          sudo gpg --dearmor --output /usr/share/keyrings/intel-sgx.gpg intel.key
+          echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/intel-sgx.gpg] https://download.01.org/intel-sgx/sgx_repo/ubuntu noble main' | sudo tee /etc/apt/sources.list.d/intel-sgx.list
+          sudo apt-get update
+          sudo apt-get install -y libsgx-dcap-quote-verify-dev=1.26.100.1-noble1 libsgx-dcap-quote-verify=1.26.100.1-noble1
+          echo '90dc9d13d0e48d11521a384c24d98f5fd6f9dced97507ae6fce1d53e41b64892940de4df7b05e82c9bf014a76db283d2  /usr/lib/x86_64-linux-gnu/libsgx_dcap_quoteverify.so.1' | sha384sum -c -
+      - name: Test Azure and GCP key-release separation
+        working-directory: trustee-launch-dev
+        env:
+          SGX_SDK: /usr
+        run: cargo +1.99.1 test --locked -p kbs --features launch-gcp-credentials --lib gcp_snp_key_release
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: cloud-api-adaptor/src/cloud-api-adaptor/go.mod
+          cache: false
+      - name: Test the Azure provider
+        working-directory: cloud-api-adaptor/src/cloud-providers
+        run: go test -mod=readonly -race ./azure
+      - name: Test the Azure pod network helper
+        working-directory: cloud-api-adaptor/src/cloud-api-adaptor
+        run: go test -mod=readonly -race ./cmd/azure-pod-network
