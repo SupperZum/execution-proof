@@ -31,6 +31,19 @@ def run_json(args, *, timeout=25):
     return json.loads(result.stdout)
 
 
+def wait_bridge_ready(stream):
+    deadline = time.monotonic() + 15
+    diagnostics = bytearray()
+    while b"AZURE_SNP_CONTROL_LISTENING" not in diagnostics.split(b"\n")[:-1]:
+        remaining = deadline - time.monotonic()
+        require(remaining > 0 and select.select([stream], [], [], remaining)[0],
+                "bootstrap bridge did not start")
+        block = os.read(stream.fileno(), 4096)
+        require(block, "bootstrap bridge did not start")
+        require(len(diagnostics) + len(block) <= 16384, "bootstrap bridge diagnostic limit")
+        diagnostics.extend(block)
+
+
 def boot_connection(listener, bridge, deadline, refresh):
     refresh_at = time.monotonic() + 25
     while time.monotonic() < deadline:
@@ -97,9 +110,7 @@ def channel(config, out):
             process = scope.enter_context(child(invocation, stdout=subprocess.DEVNULL,
                                                 stderr=subprocess.PIPE))
             scope.enter_context(process.stderr)
-            ready = select.select([process.stderr], [], [], 15)[0]
-            require(ready and process.stderr.readline() == b"AZURE_SNP_CONTROL_LISTENING\n",
-                    "bootstrap bridge did not start")
+            wait_bridge_ready(process.stderr)
             save(out / "listener-ready.json", {"vm": observed["vm"], "at_unix": int(time.time())})
             if not already_booting:
                 start_enrolled_vm(observed["vm"]["resource_id"], client_id=azure.get("lifecycle_client_id", azure.get("client_id")))
@@ -226,8 +237,11 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
     phase, enrollment = serial.receive(("admission_request", "azure-snp-rejected"))
     expected_rejection = config.get("expected_rejection")
     if phase == "azure-snp-rejected":
-        require(expected_rejection and enrollment.get("stage") in expected_rejection, "unexpected Azure guest rejection")
-        save(out / "guest-rejection.json", enrollment)
+        stage = enrollment.get("stage") if isinstance(enrollment, dict) else None
+        require(isinstance(stage, str) and re.fullmatch(r"[a-z_]{1,64}", stage),
+                "invalid Azure guest rejection stage")
+        save(out / "guest-rejection.json", {"stage": stage})
+        require(expected_rejection and stage in expected_rejection, "unexpected Azure guest rejection")
         mark("unproven")
         return "unproven"
     require(not expected_rejection, "negative unexpectedly reached admission")
