@@ -163,6 +163,12 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
         serial.send({"management_tls_private_key_pem": (keys / "server.key").read_text()})
         serial.receive("sandbox-ready")
         candidate = serial.receive("sandbox-candidate")
+        candidate_container = candidate["container_id"]
+        require(isinstance(candidate_container, str)
+                and len(candidate_container) == 64
+                and all(c in "0123456789abcdef" for c in candidate_container),
+                "invalid guest container candidate")
+        print(f"sandbox-candidate uid={pod_job['selection']['uid']} container={candidate_container}", flush=True)
         pod, observed = pod_binding.observe(pod_job, config["caa"].get("readback"))
         caa, sandbox = observed["caa"], observed["sandbox"]
         azure = config["azure"]
@@ -171,7 +177,7 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
         require(arm["vm"] == read(out / "arm-readback.json")["vm"],
                 "Pod incarnation changed since authenticated bootstrap")
         network = pod_binding.enroll(pod_job["state"], pod_job["job_id"], pod_job["selection"],
-                                     pod, sandbox, caa, arm, candidate["container_id"], guest_address,
+                                     pod, sandbox, caa, arm, candidate_container, guest_address,
                                      int(time.time()))
         save(out / "pod-binding.json", network)
     elif config.get("caa") is not None:
