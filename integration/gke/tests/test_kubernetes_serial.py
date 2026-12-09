@@ -491,6 +491,47 @@ class SerialTests(unittest.TestCase):
                     self.assertEqual(gateway._stage, "unproven")
         self.assert_no_control()
 
+    def test_snp_driver_stops_after_unproven_bootstrap(self):
+        attempt = "pod-" + EXPECTED.pod_uid
+        replies = {
+            "snp-sandbox": {}, "sandbox-ready": {}, "sandbox-candidate": CANDIDATE, "snp-capsule": {},
+            "snp-key-release": {"capture": "preparation"},
+            "admission_request": {"guest_nonce": "ab" * 32, "delivery": "delivery"},
+            "ready": {}, "snp-bootstrap": {},
+        }
+        received, sent, events = [], [], []
+
+        def public(phases, *, deadline):
+            phase = next(iter(sorted(phases - {"unproven"})))
+            received.append(phases)
+            return replies[phase]
+
+        gateway = SimpleNamespace(
+            _public=public, _control=lambda value, *, deadline: sent.append(value),
+            _wait_startup_marker=lambda: None, send_management_key=lambda key, deadline: None,
+        )
+        operations = {
+            "begin": {"challenge": {"statement": {"challenge_id": "challenge", "attempt_id": attempt}}},
+            "authorize_key_release": {"authorization": "permit"},
+            "admit_pod": {"authorization": {"admitted": True}},
+        }
+
+        def authority(operation, **kwargs):
+            events.append(operation)
+            return operations[operation]
+
+        with mock.patch.object(controller, "_candidate"), \
+                mock.patch.object(controller, "match_candidate", return_value=CID):
+            result = snp_launch.drive(
+                gateway, authority, EXPECTED, lambda deadline: READBACK, "management", {"trust": True},
+                b"ak", {"statement": {"attempt_id": attempt}}, SPEC, self.archive, None, None,
+                self.deadline, lambda: sent.append("before-stop"),
+            )
+        self.assertEqual(result, {"attempt_id": attempt, "protected_export_available": False})
+        self.assertEqual(received[-1], {"snp-bootstrap", "unproven"})
+        self.assertEqual(sent[-3:], ["collect", "before-stop", {"stop": True}])
+        self.assertEqual(events, ["begin", "authorize_key_release", "admit_pod"])
+
     def test_candidate_deadline_is_bounded(self):
         deadline = time.monotonic() + 1
         gateway = controller.LocalSerial(
