@@ -22,6 +22,7 @@ import zlib
 import archive_delivery
 import kubernetes_serial as controller
 import run
+import snp_launch
 
 
 CID = "a1" * 32
@@ -132,6 +133,15 @@ class PipePeer:
         if not ready:
             raise TimeoutError("test peer")
         return os.read(self.read_fd, size)
+
+
+class LocalSnpGateway(snp_launch.Gateway):
+    _io = controller.LocalSerial._io
+
+    def __init__(self, read_fd, write_fd, deadline):
+        controller.LocalSerial.__init__(self, read_fd, write_fd, deadline)
+        self._frames = self._sent = 0
+        self._child = SimpleNamespace(stdin=SimpleNamespace(fileno=lambda: write_fd))
 
 
 class SerialTests(unittest.TestCase):
@@ -380,6 +390,105 @@ class SerialTests(unittest.TestCase):
                     getattr(gateway, operation)()
                 self.assertEqual(controller.attempt.failure_record(error.exception, "console-command")["reason"],
                                  "guest_management_relay_failed")
+        self.assert_no_control()
+
+    def test_snp_sandbox_diagnostics_keep_the_reason(self):
+        for phases in (
+            {"snp-key-release"}, {"admission_request"}, {"ready"},
+            {"snp-bootstrap", "unproven"}, {"snp-export", "unproven"},
+            {"archive-pending"}, {"archive-acknowledged"},
+        ):
+            for stage, reason in (
+                ("sandbox_lifetime", "guest_sandbox_lifetime_failed"),
+                ("management_relay", "guest_management_relay_failed"),
+            ):
+                with self.subTest(phases=phases, stage=stage):
+                    gateway = LocalSnpGateway(self.host_read, self.host_write, self.deadline)
+                    publish(self.peer, "unproven", {"stage": stage, "error_class": "rejected"})
+                    with self.assertRaisesRegex(controller.GatewayError, f"^{reason}$") as failed:
+                        gateway._public(phases)
+                    self.assertEqual(failed.exception.guest_stage, stage)
+                    self.assertEqual(failed.exception.error_class, "rejected")
+                    self.assertEqual(controller.attempt.failure_record(
+                        failed.exception, "console-command")["reason"], reason)
+        self.assert_no_control()
+
+    def test_snp_diagnostics_abort_authorization_before_writing(self):
+        for stage, reason in (
+            ("sandbox_lifetime", "guest_sandbox_lifetime_failed"),
+            ("management_relay", "guest_management_relay_failed"),
+        ):
+            frame = wire(encode({
+                "version": 1, "purpose": controller.serial.RESPONSE, "phase": "unproven",
+                "publication": {"stage": stage, "error_class": "rejected"},
+            }))
+            for buffered in (0, 2, len(frame)):
+                with self.subTest(stage=stage, buffered=buffered):
+                    gateway = LocalSnpGateway(self.host_read, self.host_write, self.deadline)
+                    gateway._stage = "snp-key-release"
+                    if buffered:
+                        self.peer.sendall(frame[:buffered])
+                        gateway._io(self.deadline)
+                    if buffered < len(frame):
+                        self.peer.sendall(frame[buffered:])
+                    try:
+                        with self.assertRaisesRegex(controller.GatewayError, f"^{reason}$") as failed:
+                            gateway._control({"authorization": {}}, deadline=self.deadline)
+                        self.assertEqual(failed.exception.guest_stage, stage)
+                        self.assertEqual(failed.exception.error_class, "rejected")
+                        self.assertEqual(controller.attempt.failure_record(
+                            failed.exception, "console-command")["reason"], reason)
+                        self.assertEqual(gateway._failure, reason)
+                        self.assertEqual(gateway._sent, 0)
+                    finally:
+                        if select.select([self.host_read], [], [], 0)[0]:
+                            os.read(self.host_read, 65536)
+        self.assert_no_control()
+
+    def test_snp_sandbox_attach_failure_while_waiting_for_ready(self):
+        gateway = LocalSnpGateway(self.host_read, self.host_write, self.deadline)
+        gateway._stage = "admission_request"
+        publish(self.peer, "unproven", {"stage": "sandbox_attach", "error_class": "rejected"})
+        reason = "guest_sandbox_attach_failed"
+        with self.assertRaisesRegex(controller.GatewayError, f"^{reason}$") as failed:
+            gateway._public({"ready"})
+        self.assertEqual(failed.exception.guest_stage, "sandbox_attach")
+        self.assertEqual(failed.exception.error_class, "rejected")
+        self.assertEqual(controller.attempt.failure_record(
+            failed.exception, "console-command")["reason"], reason)
+        self.assert_no_control()
+
+    def test_snp_unsolicited_empty_unproven_still_aborts_authorization(self):
+        gateway = LocalSnpGateway(self.host_read, self.host_write, self.deadline)
+        gateway._stage = "snp-key-release"
+        publish(self.peer, "unproven", {})
+        with self.assertRaisesRegex(controller.GatewayError, "^unsolicited_serial_output$"):
+            gateway._control({"authorization": {}}, deadline=self.deadline)
+        self.assert_no_control()
+
+    def test_snp_empty_unproven_and_diagnostic_have_distinct_schemas(self):
+        for phases, publication, error in (
+            ({"snp-bootstrap", "unproven"}, {}, None),
+            ({"snp-export", "unproven"}, {}, None),
+            ({"admission_request"}, {}, "unexpected_phase"),
+            ({"snp-capsule"}, {"stage": "sandbox_lifetime", "error_class": "rejected"}, "unexpected_phase"),
+            ({"snp-bootstrap", "unproven"}, {"stage": "sandbox_lifetime"}, "public_schema"),
+            ({"snp-export", "unproven"}, {"stage": [], "error_class": "rejected"}, "public_schema"),
+            ({"snp-export", "unproven"}, {"stage": "sandbox_lifetime", "error_class": "timeout"}, "public_schema"),
+            ({"snp-export", "unproven"}, {"stage": "unknown", "error_class": "rejected"}, "public_schema"),
+            ({"admission_request"}, {"stage": "sandbox_attach", "error_class": "rejected"}, "public_schema"),
+            ({"snp-export", "unproven"},
+             {"stage": "sandbox_lifetime", "error_class": "rejected", "extra": True}, "public_schema"),
+        ):
+            with self.subTest(phases=phases, publication=publication):
+                gateway = LocalSnpGateway(self.host_read, self.host_write, self.deadline)
+                publish(self.peer, "unproven", publication)
+                if error:
+                    with self.assertRaisesRegex(controller.GatewayError, f"^{error}$"):
+                        gateway._public(phases)
+                else:
+                    self.assertEqual(gateway._public(phases), {})
+                    self.assertEqual(gateway._stage, "unproven")
         self.assert_no_control()
 
     def test_candidate_deadline_is_bounded(self):

@@ -22,6 +22,32 @@ from snp_verifier import PROFILE
 
 
 class Gateway(cloud.GceSerial):
+    _SANDBOX_PHASES = frozenset({
+        "snp-key-release", "admission_request", "ready", "snp-bootstrap",
+        "snp-export", "archive-pending", "archive-acknowledged",
+    })
+
+    def _write(self, raw, *, deadline=float("inf")):
+        if self._buffer:
+            self._reject_control_output(min(deadline, self._deadline()))
+        super()._write(raw, deadline=deadline)
+
+    def _control_writable(self, until):
+        writable = self._io(until, writable=True)
+        if self._buffer:
+            self._reject_control_output(until)
+        serial._require(time.monotonic() < until, "phase_deadline")
+        return writable
+
+    def _reject_control_output(self, until):
+        # A supervised guest can terminate while the controller prepares its reply.
+        if self._stage in self._SANDBOX_PHASES or self._stage == "unproven":
+            magic = serial.PUBLIC_MAGIC
+            if magic.startswith(self._buffer[:len(magic)]):
+                self._public({"unproven"}, deadline=until)
+        self._failure = "unsolicited_serial_output"
+        raise serial.GatewayError(self._failure)
+
     def _decode_public(self, raw, phases, ready_diagnostics):
         fields = {
             "snp-sandbox": [],
@@ -31,12 +57,37 @@ class Gateway(cloud.GceSerial):
             "snp-bootstrap": ["capture", "delivery"],
             "snp-export": ["export_json_base64"],
         }
-        if not fields.keys() & phases:
+        guarded = phases == {"unproven"} or bool(phases & self._SANDBOX_PHASES)
+        if not guarded and not fields.keys() & phases:
             return super()._decode_public(raw, phases, ready_diagnostics)
-        value = kube._publication(raw, phases)
+        wire_phases = phases | {"unproven"} if guarded else phases
+        value = kube._publication(raw, wire_phases)
         serial._no_secret(value)
         phase = value["phase"]
-        serial._keys(value["publication"], fields.get(phase, []))
+        publication = value["publication"]
+        if phase == "unproven":
+            if guarded and publication != {}:
+                serial._keys(publication, ["stage", "error_class"])
+                stage, error_class = publication["stage"], publication["error_class"]
+                reasons = {
+                    "sandbox_lifetime": "guest_sandbox_lifetime_failed",
+                    "management_relay": "guest_management_relay_failed",
+                }
+                if phases == {"ready"}:
+                    reasons["sandbox_attach"] = "guest_sandbox_attach_failed"
+                serial._require(type(stage) is str and stage in reasons and error_class == "rejected",
+                                "public_schema")
+                error = serial.GatewayError(reasons[stage])
+                error.guest_stage = stage
+                error.error_class = error_class
+                self._stage = "unproven"
+                raise error
+            serial._require("unproven" in phases, "unexpected_phase")
+            serial._keys(publication, [])
+        elif phase in fields:
+            serial._keys(publication, fields[phase])
+        else:
+            return super()._decode_public(raw, phases, ready_diagnostics)
         return value
 
     def send_management_key(self, key, deadline):
@@ -109,6 +160,11 @@ def drive(gateway, authority, expected, read_worker, management_key, trust, ak, 
     def send(value):
         gateway._control(value, deadline=deadline)
 
+    def stop_unproven():
+        before_stop()
+        send({"stop": True})
+        return {"attempt_id": attempt, "protected_export_available": False}
+
     begin = authority("begin", signed_intent=signed_intent)["challenge"]
     challenge = begin["statement"]
     challenge_id = challenge["challenge_id"]
@@ -137,15 +193,15 @@ def drive(gateway, authority, expected, read_worker, management_key, trust, ak, 
     send({"signed_authorization": list(encode(admitted))})
     receive("ready")
     send("collect")
-    bootstrap = receive("snp-bootstrap")
+    bootstrap = receive("snp-bootstrap", "unproven")
+    if not bootstrap:
+        return stop_unproven()
     require(bootstrap["delivery"] == delivery, "snp_delivery_binding")
     receipt = authority("accept_bootstrap", challenge_id=challenge_id, **bootstrap)["receipt"]
     send({"signed_receipt": list(encode(receipt))})
     exported = receive("snp-export", "unproven")
     if not exported:
-        before_stop()
-        send({"stop": True})
-        return {"attempt_id": attempt, "protected_export_available": False}
+        return stop_unproven()
     pack = base64.b64decode(exported["export_json_base64"], validate=True)
     document = serial._json(pack)
     require(document["signed_intent"] == signed_intent and document["challenge"] == begin
