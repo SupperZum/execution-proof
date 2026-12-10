@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "purpose": "onb17.manual-qualification-independent-review.v1",
+  "reviewer": "SET_REVIEWER",
+  "reviewed_at": 0,
+  "qualification_id": "SET_QUALIFICATION_ID",
+  "issuer": "SET_QUALIFICATION_ISSUER",
+  "validity": { "not_before": 0, "expires": 0 },
+  "boot_binding_sha384": "SET_VERIFIED_BOOT_BINDING_SHA384",
+  "pe_sha384": "SET_PE_AUTHENTICODE_SHA384",
+  "firmware_mrtd": "SET_ENDORSED_FIRMWARE_MRTD",
+  "module_policy_sha384": "SET_MODULE_POLICY_SHA384",
+  "evidence_refs": {
+    "artifact_closure_sha384": "SET_ARTIFACT_CLOSURE_SHA384",
+    "firmware_causality_sha384": "SET_FIRMWARE_CAUSALITY_SHA384",
+    "producer_isolation_sha384": "SET_PRODUCER_ISOLATION_SHA384",
+    "no_state_copy_sha384": "SET_NO_STATE_COPY_SHA384"
+  },
+  "retired_instance_id": "SET_DECIMAL_INSTANCE_ID",
+  "retired_at": 0,
+  "experimental_retire_before": 0,
+  "experiment_namespace": "qexp-",
+  "normal_namespace": "SET_WORKLOAD_PREFIX",
+  "workflow_id": "SET_WORKFLOW_ID",
+  "decision": "PENDING_REVIEW",
+  "authentication_only": true
+}

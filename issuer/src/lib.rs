@@ -1,7 +1,16 @@
-//! Software-lab issuer with signed intent, bootstrap PoP and durable admission.
-//! Hardware bootstrap and execution-proof production adapters are unavailable.
+//! Signed intent, bootstrap PoP and durable admission for the software profile.
+//! The default-off GCP module adds a separately qualified hardware bootstrap;
+//! neither profile produces protected execution evidence.
 
+#[cfg(feature = "azure-snp")]
+pub mod azure_snp;
 mod clock;
+#[cfg(feature = "gcp")]
+pub mod gcp;
+#[cfg(feature = "gcp")]
+pub mod gcp_operator;
+#[cfg(feature = "gcp")]
+pub mod gcp_snp;
 mod policy_admission;
 mod store;
 
@@ -549,4 +558,41 @@ fn random_id() -> Result<String, Error> {
         .fill(&mut bytes)
         .map_err(|_| Error::EntropyUnavailable)?;
     Ok(hex(&bytes))
+}
+
+#[cfg(any(feature = "gcp", feature = "azure-snp"))]
+fn reserve_bootstrap(
+    store: &store::Store,
+    intent: &VerifiedTenantIntent,
+    signed_intent: &[u8],
+    boot_profile: &str,
+    producer_profile: &str,
+    clock: &dyn IssuerClock,
+    ttl: u64,
+) -> Result<store::ChallengeRecord, Error> {
+    let statement = intent.statement();
+    Ok(store.reserve(
+        &store::ChallengeRecord {
+            challenge: BootstrapChallenge {
+                validity: statement.validity,
+                version: BOOTSTRAP_VERSION,
+                purpose: CHALLENGE_PURPOSE.into(),
+                audience: statement.audience.clone(),
+                authority: statement.authority.clone(),
+                tenant: statement.tenant.clone(),
+                workload_id: statement.workload_id.clone(),
+                attempt_id: statement.attempt_id.clone(),
+                challenge_id: random_id()?,
+                nonce_hex: random_id()?,
+                intent_sha384: intent.digest_sha384().into(),
+                boot_profile_sha384: boot_profile.to_owned(),
+                producer_profile_sha384: producer_profile.to_owned(),
+            },
+            grant_id: format!("grant-{}", random_id()?),
+            signed_intent_json: signed_intent.into(),
+            intent_sha384: intent.digest_sha384().into(),
+        },
+        clock,
+        ttl,
+    )?)
 }
