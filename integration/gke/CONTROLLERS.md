@@ -22,7 +22,9 @@ cargo build --locked --manifest-path "$WORKSPACE/execution-proof-prototype/Cargo
 
 Select the TLS endpoint names for Authority, KBS and the OCI registry. Create
 new role keys and certificate pins for the deployment, or supply matching
-operator-managed credentials. Use the public root set to fill the boot and
+operator-managed credentials. For the prototype signer, choose a fresh, canonical path directly under
+`/tmp` for `PRIVATE_ROOTS`. The command creates both root directories.
+Use the public root set to fill the boot and
 service configs. Keep signing keys in their respective trusted domains.
 
 ```bash
@@ -127,7 +129,10 @@ python3 -B tools/controller/run.py preflight deployment.json qualification-opera
 
 2. Fill `templates/experiment.example.json` using the typed
    `ExperimentConfig` in `tools/qualification-experiment/src/lib.rs`. Select the signed intent,
-   exact artifact expectations, pre-grant worker and policy scope. Use a
+   exact artifact expectations, pre-grant worker and policy scope. The experiment
+   requires `qexp-` for the workload ID, attempt ID, container ID and execution
+   audience, and `application-init` for the container role. Allow the same
+   prefix in the experimental KBS policy. Use a
    fresh state path and an experimental retirement cutoff that covers the
    run. Set `authority` to the experiment executable and its SHA-384.
    Configure the qualification Kata caller using
@@ -150,15 +155,162 @@ python3 -B tools/controller/run.py preflight deployment.json qualification-opera
      "$EXPERIMENT_CONFIG" "$COLLATERAL" "$BOOT_BINDING_SHA384" "$WORKERS_JSON" "$QUOTE_CHECK_DIR"
    ```
 
-4. Retire the exact experiment VM and boot disk and capture authenticated
-   absence readbacks. Prepare the four qualification evidence files and
-   the independent acceptance review for that profile. Use the signer
-   schemas in `tools/qualification-signer/src/main.rs` for the selection
-   and review. Sign Q after the experimental retirement cutoff with the
-   selected qualification key. Both TDX quote checks are inputs to this
-   review. The signer also requires the retired instance ID, artifact
-   closure, firmware causality, producer isolation and no-state-copy
-   evidence. Store the independently selected Q public key as 32 raw bytes.
+4. Record the numeric VM ID, boot disk ID, their names and the experiment's
+   `retire_before` (Unix seconds). Retire that VM and disk before the cutoff.
+   Check absence through authenticated Compute instance and disk reads for
+   the recorded resources in the same project and zone. Preserve the readbacks
+   and their time. An authorization error leaves retirement unconfirmed.
+   Continue with the review below before scheduling a normal Pod.
+
+## Review and sign the Intel TDX qualification
+
+Q records a reviewer's acceptance of the producer for one measured boot
+profile and validity window. The qualification VM supplies the evidence.
+The normal GKE Pod gets its own identity, tenant intent, grant and execution
+record. Use a new qualification when the measured profile changes or Q expires.
+
+### Collect and review the evidence
+
+Keep the original qualification archive, both worker responses from step 3,
+the boot package and the Compute readbacks. `QUALIFICATION_ARCHIVE` is the
+`archive` path in the qualification operator config. In the quote-check
+result, require both `bootstrap_checked` and `execution_quote_checked` to
+be true. On the trusted operator host set
+`SIGNER` to the canonical path of the qualification signer built for this
+workflow. Use canonical absolute paths throughout. Set `Q_DIR` to a fresh
+output directory and `PROFILE_INPUTS` to a new directory for the public
+profile inputs. Set `BOOT_CONFIG` and `PRODUCER_CORE` to the configuration
+and producer core shipped with the image (the operator config's `boot_config`
+and `producer_core`). Set `PE_FILE` to `kernel/bootx64.efi` in that PodVM
+build directory. Set `BINDING_JSON` to the boot binding from the signed
+artifact preparation. Its four digest fields bind the config, producer core,
+artifact manifest and reference policy. Use the step 2 experiment config
+with the independently selected artifact expectations.
+
+```bash
+set -euo pipefail
+mkdir -m 700 "$Q_DIR" "$PROFILE_INPUTS"
+EVIDENCE_DIR="$Q_DIR/review-evidence"
+mkdir -m 700 "$EVIDENCE_DIR"
+jq -e '.artifact_expectations' "$EXPERIMENT_CONFIG" > "$PROFILE_INPUTS/expectations.json"
+cp "$BINDING_JSON" "$PROFILE_INPUTS/binding.json"
+cp "$QUALIFICATION_ARCHIVE/manifest.json" "$PROFILE_INPUTS/signed-manifest.json"
+cp "$QUALIFICATION_ARCHIVE/references.json" "$PROFILE_INPUTS/signed-references.json"
+"$SIGNER" profile-check "$BOOT_CONFIG" "$PRODUCER_CORE" "$PROFILE_INPUTS" "$PE_FILE" \
+  > "$Q_DIR/public-profile-check.json"
+jq -e '.status == "PUBLIC_PROFILE_AUTHENTICATED_NOT_QUALIFIED"' "$Q_DIR/public-profile-check.json"
+```
+
+The reviewer prepares the following four public JSON receipts in `EVIDENCE_DIR`.
+For each, identify the profile, record what was observed and reference the
+original files by SHA-384. Keep the originals separately so another reviewer
+can check the observations. The signer authenticates the receipt bytes. The
+reviewer evaluates whether the evidence meets the deployment's trust policy.
+
+| Receipt | What to check against the original evidence |
+| --- | --- |
+| `artifact-closure.json` | Match the qualification VM's boot disk source image ID to the imported image. Check the archive digest in `disk/import-manifest.json` from that build. Record the verified boot binding and digests of the producer core, signed manifest, references and profile-check result. |
+| `firmware-causality.json` | Match the firmware MRTD to the authenticated Google firmware endorsement and check the selected Intel module policy. Check the binding in both `bootstrap-history-response.json` and `execution-hardware-response.json` from step 3 against the authenticated profile. Preserve the endorsement and worker-response digests. |
+| `producer-isolation.json` | Trace the measured producer core and boot policy to the recorder in the guest. Review the protected record, controller receipt and execution quote. Record what supports process separation and whether recorder impersonation was tested. |
+| `no-state-copy.json` | Inspect the kernel build's suspend settings, the actual VM's restart and host-maintenance settings, the migration support for its machine type, and retirement of its VM and disk. Record the scope of these observations and any untested snapshot or restore behavior. |
+
+From `integration/gke`, start the fifth receipt with the
+[review template](templates/qualification-review.example.json).
+
+```bash
+REVIEW="$EVIDENCE_DIR/qualification-review.json"
+cp templates/qualification-review.example.json "$REVIEW"
+(cd "$EVIDENCE_DIR" && sha384sum artifact-closure.json firmware-causality.json producer-isolation.json no-state-copy.json)
+```
+
+Fill `evidence_refs` with those four digests. Take `boot_binding_sha384`
+from `public-profile-check.json`. Take `pe_sha384` from
+`expectations.json`'s `pe_authenticode_sha384` and take `firmware_mrtd`
+and `module_policy_sha384` from the same file. Use the selected qualification
+issuer, a fresh qualification ID, the reviewer's ID and the deployment's
+`PROOF_WORKFLOW_ID`. Set `experiment_namespace` to `PROOF_QUALIFICATION_PREFIX`
+and `normal_namespace` to `PROOF_WORKLOAD_PREFIX`. Put the retired VM's numeric
+ID in a JSON **string** and the observed retirement time in `retired_at`.
+
+Choose the validity window and the operator's absolute deadline in Unix
+seconds before confirming the review. Copy `experimental_retire_before`
+from the experiment's `retire_before`. Set `not_before` strictly after
+that cutoff. Set `expires` within the approved deadline and allow time for
+the normal launch. The controller checks that Q covers the remaining launch
+timeout. Keep the receipt pending until the reviewer accepts this exact
+profile, including any documented limits. On acceptance, enter the actual
+confirmation time in `reviewed_at` and set `decision` to
+`accepted_exact_profile_d5_d7`. The signer requires
+`retired_at <= reviewed_at <= not_before`. Run `check` and `sign` once the
+window opens and within 120 seconds of both confirmation and `not_before`.
+If that interval is missed, obtain a fresh review confirmation for a new
+window. Preserve the original receipts and decisions.
+
+### Create the signing inputs and verify Q
+
+Prepare these commands before the review window opens. Set
+`QUALIFICATION_ISSUER` and `ABSOLUTE_DEADLINE` from the operator's approved
+configuration. Supply the deadline as an integer. `PUBLIC_ROOTS` and `PRIVATE_ROOTS` are the directories used
+by `make-roots.py` before building the image. Its `qualification.pub` is the
+32-byte raw Ed25519 key pinned in the boot configuration. Its matching
+`qualification.pk8` is the 83-byte PKCS#8 v2 private key. The signer requires
+that key at `/tmp/<operator-owned-directory>/qualification.pk8`, directory
+mode 0700 and file mode 0600. Keep it on the signing host. Use the public
+key and public evidence for subsequent checks.
+
+After finalizing the review, generate the unsigned statement and the operator
+selection. The review digest covers the exact bytes of the fifth file. Keep
+all five files unchanged after hashing. Store other files outside `EVIDENCE_DIR`.
+
+```bash
+UNSIGNED_Q="$Q_DIR/qualification.unsigned.json"
+SELECTION="$Q_DIR/qualification-selection.json"
+SIGNED_Q="$Q_DIR/qualification.signed.json"
+QUALIFICATION_PUBLIC_KEY="$PUBLIC_ROOTS/qualification.pub"
+review_sha=$(sha384sum "$REVIEW" | cut -d' ' -f1)
+
+jq --arg digest "$review_sha" '{
+  version: 1, purpose: "qlad.execution-proof.gcp-producer-qualification.v1",
+  profile: "onb17.gcp-exact-profile-d5-d7.v1", claim: "exact_profile_boot_producer_d5_d7_qualified"
+} + {qualification_id, issuer, boot_binding_sha384, pe_sha384, firmware_mrtd, module_policy_sha384, validity}
+  + {evidence_refs: (.evidence_refs + {qualification_review_sha384: $digest})}' "$REVIEW" > "$UNSIGNED_Q"
+
+jq --arg digest "$review_sha" --arg issuer "$QUALIFICATION_ISSUER" --argjson deadline "$ABSOLUTE_DEADLINE" \
+  --slurpfile boot "$BOOT_CONFIG" --slurpfile profile "$Q_DIR/public-profile-check.json" \
+  --slurpfile exp "$PROFILE_INPUTS/expectations.json" '{
+    version: 1, purpose: "onb17.manual-qualification-selection.v1",
+    review_sha384: $digest, absolute_deadline: $deadline,
+    expected: {issuer: $issuer, qualification_public_key: $boot[0].roots.qualification_public_key,
+      boot_binding_sha384: $profile[0].boot_binding_sha384, pe_sha384: $exp[0].pe_authenticode_sha384,
+      firmware_mrtd: $exp[0].firmware_mrtd, module_policy_sha384: $exp[0].module_policy_sha384,
+      evidence_refs: (.evidence_refs + {qualification_review_sha384: $digest})}
+  } + {reviewer, experiment_namespace, normal_namespace, workflow_id,
+       retired_instance_id, retired_at, experimental_retire_before}' "$REVIEW" > "$SELECTION"
+
+"$SIGNER" check "$UNSIGNED_Q" "$SELECTION" "$EVIDENCE_DIR" "$QUALIFICATION_PUBLIC_KEY"
+"$SIGNER" sign "$UNSIGNED_Q" "$SELECTION" "$EVIDENCE_DIR" "$QUALIFICATION_PUBLIC_KEY" \
+  "$PRIVATE_ROOTS/qualification.pk8" "$SIGNED_Q"
+"$SIGNER" check-signed "$SIGNED_Q" "$SELECTION" "$EVIDENCE_DIR" "$QUALIFICATION_PUBLIC_KEY" \
+  > "$Q_DIR/qualification-check-signed.json"
+jq -e '.status == "SIGNED_REVIEW_DECISION_AUTHENTICATED" and .qualification_signed == true' \
+  "$Q_DIR/qualification-check-signed.json"
+```
+
+Use a fresh `SIGNED_Q` path. In the [Pod operator configuration](operator.example.json),
+set `signed_q`, `selection`, `evidence_dir` and `qualification_public_key` to the
+paths above. Pin `qualification_checker.path` and its `sha384` to this signer.
+Use the reviewed `selection.expected` for the normal Authority's
+[`qualification` expectations](templates/issuer.example.json). Keep the signed
+Q and the public bundle with the run. If the signer prints
+`qualification decision signer rejected`, rerun `check` on the unsigned
+inputs while the window is live. Check the five filenames and byte digests,
+the review and cutoff times, and the key pinned in the boot config. If
+`check` passes but `sign` fails, check the private key path and permissions,
+the fresh output path, and the remaining review window.
+
+The signed check returns
+`execution_verified: false` at this stage. Verify the fresh Pod's execution
+with the [independent verifier](../../docs/run-prototype.md#verify-the-new-execution).
 
 ## Launch the gated Pod and archive the proof
 

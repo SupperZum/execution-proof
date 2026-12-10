@@ -153,9 +153,15 @@ Use the immutable configuration section of
 KMS key version to the same deployment. Match the public relay certificate,
 client CA and client leaf hash in the boot configuration to `relay.json`.
 
-For the early sandbox profile, set `"sandbox_gateway": true` in `relay.json`
-and generate `rpc.json` with `gcp-build-inputs --sandbox-rpc-policy`. Set the
-boot configuration's relay and RPC digests from these exact bytes. The builder
+The [GKE Intel TDX qualification controller](../gke/CONTROLLERS.md#run-a-qualification-vm)
+uses the early sandbox profile. For this path set `"sandbox_gateway": true`
+in `relay.json` and generate the RPC policy before hashing the boot inputs:
+
+```sh
+"$validator" --sandbox-rpc-policy > inputs/public/rpc.json
+```
+
+Set the boot configuration's relay and RPC digests from these exact bytes. The builder
 checks that the measured relay config selects the supplied RPC policy.
 
 The Ubuntu resolver from `libseccomp2` version

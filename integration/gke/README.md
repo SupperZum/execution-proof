@@ -132,13 +132,14 @@ the qualification profile.
 ## 3. Prepare qualification and the launch controller
 
 Run the following commands from `integration/gke`. Set the three build variables to the
-workflow ID and the qualification and workload prefixes independently selected
-for the deployment. Set `PROOF_PUBLIC_INPUT_ROOT` to an existing canonical
+deployment workflow ID, the qualification prefix `qexp-` required by the
+Intel TDX experiment, and a distinct prefix for normal workloads. Set `PROOF_PUBLIC_INPUT_ROOT` to an existing canonical
 absolute directory for public evidence only. These values constrain what
 the signer and assembler accept.
 
 ```bash
-export PROOF_WORKFLOW_ID PROOF_QUALIFICATION_PREFIX PROOF_WORKLOAD_PREFIX PROOF_PUBLIC_INPUT_ROOT
+export PROOF_QUALIFICATION_PREFIX=qexp-
+export PROOF_WORKFLOW_ID PROOF_WORKLOAD_PREFIX PROOF_PUBLIC_INPUT_ROOT
 cargo build --locked --manifest-path tools/prototype-signer/Cargo.toml
 cargo build --locked --manifest-path tools/qualification-signer/Cargo.toml
 cargo build --locked --manifest-path tools/pack-assembler/Cargo.toml
@@ -154,19 +155,11 @@ the corresponding public key and a fresh absolute output path:
 onb17-prototype-statement-signer manifest|reference|tenant-intent STATEMENT PRIVATE_KEY PUBLIC_KEY OUTPUT
 ```
 
-The qualification signer checks the unsigned Q and its evidence before
-signing. It takes the reviewed input set as positional arguments:
-
-```text
-onb17-manual-qualification-signer check UNSIGNED_Q SELECTION EVIDENCE_DIR QUALIFICATION_PUBLIC_KEY
-onb17-manual-qualification-signer sign UNSIGNED_Q SELECTION EVIDENCE_DIR QUALIFICATION_PUBLIC_KEY QUALIFICATION_KEY SIGNED_Q
-onb17-manual-qualification-signer check-signed SIGNED_Q SELECTION EVIDENCE_DIR QUALIFICATION_PUBLIC_KEY
-```
-
-Follow [Qualification and launch controllers](CONTROLLERS.md) to configure
-and run both stages. The controller collects the protected export and the
-public protocol receipts. Use the independent quote checker and reviewed
-evidence to sign Q before opening the scheduling gate.
+Follow [Qualification and launch controllers](CONTROLLERS.md#run-a-qualification-vm)
+for the direct TDX VM. After retiring it, follow
+[Review and sign the Intel TDX qualification](CONTROLLERS.md#review-and-sign-the-intel-tdx-qualification)
+to assemble the five evidence files, sign Q and check it before scheduling
+the normal Pod.
 
 Use the designated worker's CRI socket to verify the application container
 ID before issuing the startup plan. The controller must preserve the

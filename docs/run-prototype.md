@@ -33,7 +33,9 @@ checkout_revision execution-proof-prototype "$EPP_URL" "$EPP_SHA"
 checkout_revision guest-components-prepared-dev "$GC_URL" "$GC_SHA"
 checkout_revision kata-launch-dev "$KATA_URL" "$KATA_SHA"
 checkout_revision trustee-launch-dev "$TRUSTEE_URL" "$TRUSTEE_SHA"
-git clone --branch main https://github.com/qlad-secure/cloud-api-adaptor.git cloud-api-adaptor
+# Stock CAA revision used for the Intel TDX run.
+checkout_revision cloud-api-adaptor https://github.com/qlad-secure/cloud-api-adaptor.git \
+  3a275852834a248e6bdc279498ad17bcbe7dcf1e
 root=$PWD
 mkdir -p build/bin inputs/public
 ```
@@ -42,7 +44,7 @@ Obtain the deployment inputs before creating a Pod:
 
 | Input | Contents |
 | --- | --- |
-| Kubernetes profile | Kata and PeerPod charts, worker settings for `kata-remote` and Nydus, the CRI readback helper, CAA Helm values and the Pod manifest. Use the GCP CAA OCI image built from `main`. |
+| Kubernetes profile | Kata and PeerPod charts, worker settings for `kata-remote` and Nydus, the CRI readback helper, CAA Helm values and the Pod manifest. Build the GCP CAA OCI image from the checkout above. |
 | Operator tools | The qualification driver and signer, the stock-CAA launch controller, evidence assembler and their configuration templates. The launch controller ties the Kubernetes Pod to its Compute instance and drives guest boot and admission. |
 | Workload and trust | A signed encrypted OCI image with a platform manifest digest, its Cloud KMS key version, Authority/KBS policy, TLS and signing roots, and TDX collateral. Generate private keys and obtain credentials in your deployment. |
 
@@ -128,7 +130,8 @@ profile and the two operator configurations in the
 python3 -B tools/controller/run.py qualify deployment.json qualification-operator.json
 ```
 
-After verifying and reviewing the qualification evidence, sign Q. Create
+Follow [Review and sign the Intel TDX qualification](../integration/gke/CONTROLLERS.md#review-and-sign-the-intel-tdx-qualification)
+to verify the evidence, record the review decision and sign Q. Then create
 the gated Pod and schedule it with the second operator configuration.
 Read back the new PodVM and bind the normal Authority and KBS configuration
 to that instance before running `launch`.
