@@ -103,7 +103,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .unwrap();
             let intent = verified.statement();
-            grant.validity = challenge.statement.validity.clone();
+            grant.validity = challenge.statement.validity;
             grant.grant_id = format!("grant-{}", intent.attempt_id);
             grant.binding.boot_id = format!("boot-{}", intent.attempt_id);
             grant.binding.attempt_id.clone_from(&intent.attempt_id);
