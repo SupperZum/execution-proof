@@ -137,6 +137,63 @@ def channel(config, out):
                                               "arm_confirmed_guest_stopped": True})
 
 
+def wait_running(job, scope, cid, deadline):
+    prefix = ["kubectl", "--kubeconfig", job["kubeconfig"], "-n", scope["namespace"]]
+    while True:
+        left = deadline - time.monotonic()
+        require(left > 0, "Pod Running deadline")
+        pod = run_json([*prefix, "get", "pod", scope["name"], "-o", "json"], timeout=min(10, left))
+        status = pod["status"]
+        require(pod["metadata"]["uid"] == scope["uid"] and not pod["metadata"].get("deletionTimestamp")
+                and status["phase"] in ("Pending", "Running"), "selected Pod changed or ended")
+        for row in status.get("containerStatuses", []):
+            if row["name"] == scope["container_name"]:
+                require(row["restartCount"] == 0 and row.get("containerID", "") in ("", "containerd://" + cid)
+                        and "terminated" not in row["state"], "selected task changed or ended")
+        if status["phase"] == "Running":
+            pod_binding.running(scope, pod, cid)
+            return prefix
+        time.sleep(min(0.25, left))
+
+
+def echo(job, scope, cid):
+    deadline = time.monotonic() + 45
+    prefix = wait_running(job, scope, cid, deadline)
+    fresh = secrets.token_bytes(32)
+    with child([*prefix, "attach", "-i", "-c", scope["container_name"], scope["name"]],
+               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as attach:
+        with attach.stdin, attach.stdout:
+            attach.stdin.write(fresh)
+            attach.stdin.flush()
+            reply = bytearray()
+            while len(reply) < len(fresh):
+                left = deadline - time.monotonic()
+                require(left > 0 and select.select([attach.stdout], [], [], left)[0],
+                        "Pod echo probe timed out")
+                chunk = os.read(attach.stdout.fileno(), len(fresh) - len(reply))
+                require(chunk, "Pod echo probe ended early")
+                reply.extend(chunk)
+            require(reply == fresh, "Pod echo probe failed")
+    wait_running(job, scope, cid, deadline)
+    return fresh.hex()
+
+
+def delivery_window(stage, job, intent, challenge, grant, statement=None):
+    windows = [intent["statement"]["validity"], challenge["statement"]["validity"], grant["validity"]]
+    if statement and "validity" in statement:
+        windows.append(statement["validity"])
+    first = max(w["not_before"] for w in windows)
+    if statement:
+        first = max(first, statement["appraised_at"])
+    last = min(job["initial_observation"]["stop_epoch"], *(w["expires"] for w in windows))
+    now = time.time()
+    pod_binding.audit(stage, job=job["job_id"], not_before=first, expires=last, remaining_s=int(last-now))
+    require(first < last and first - now <= 5 and now < last, stage + " outside signed window")
+    if first > now:
+        time.sleep(first - now)
+    require(first <= time.time() < last, stage + " expired before delivery")
+
+
 def run_attempt(config, out, serial, rpc_socket, guest_address):
     timeline = []
 
@@ -180,6 +237,8 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
                                      pod, sandbox, caa, arm, candidate_container, guest_address,
                                      int(time.time()))
         save(out / "pod-binding.json", network)
+        pod_binding.audit("controller.enrolled", job=pod_job["job_id"], attempt=network["attempt_id"],
+                          cid=candidate_container, nonce=network["caa"].get("nonce"), vm=caa["vm_id"])
     elif config.get("caa") is not None:
         binding = read(out / "caa-binding.json")
     enrollment_binding = network or binding
@@ -228,16 +287,28 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
     if binding is not None:
         require(launch["container_id"] == binding["container_id"], "capsule has a different CAA container")
     # The guest checks the signed window against its own boot clock.
-    time.sleep(3)
+    if network:
+        delivery_window("capsule", pod_job, intent, challenge, launch["expected_grant"])
+    else:
+        time.sleep(3)
     serial.send(dict(capsule, **private))
     private.clear()
     mark("capsule_sent")
     challenge_id = challenge["statement"]["challenge_id"]
     if encrypted:
-        preparation = serial.receive("azure-snp-key-release", timeout=45)
+        phase, preparation = serial.receive(("azure-snp-key-release", "azure-snp-rejected"), timeout=45)
+        if phase == "azure-snp-rejected":
+            stage = preparation.get("stage") if isinstance(preparation, dict) else None
+            require(isinstance(stage, str) and re.fullmatch(r"[a-z_]{1,64}", stage),
+                    "invalid Azure guest rejection stage")
+            save(out / "guest-rejection.json", {"stage": stage})
+            raise RuntimeError("early Azure guest rejection: " + stage)
         save(out / "preparation.json", preparation)
         permit = authority("authorize-key-release", *auth_state, challenge_id, out / "preparation.json")
         save(out / "key-release.json", permit)
+        if network:
+            delivery_window("permit", pod_job, intent, challenge, launch["expected_grant"],
+                            permit["authorization"]["statement"])
         serial.send(permit)
         mark("preparation_verified")
     phase, enrollment = serial.receive(("admission_request", "azure-snp-rejected"))
@@ -292,7 +363,10 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
         run_json([verifier, "replay", verifier_policy, out / "intent.json", out / "challenge.json",
                   out / "bootstrap.json", out / "receipt.json"])
         mark("bootstrap_verified_and_replayed")
-        time.sleep(4)
+        if network:
+            delivery_window("receipt", pod_job, intent, challenge, launch["expected_grant"], receipt["statement"])
+        else:
+            time.sleep(4)
         serial.send({"signed_receipt": list(wire(receipt))})
         mark("receipt_sent")
         if creating is not None and creating.wait(timeout=25) != 0:
@@ -311,6 +385,15 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
             if config.get("qualification_exec_errno") and not network:
                 require(encrypted, "exec denial requires encrypted preparation")
                 save(out / "guest-errno.json", run_json(rpc("qualification-errno"), timeout=45))
+            if config.get("qualification_exec_errno") and network and encrypted:
+                expected_fault = {
+                    "attempt_id": attempt_id, "container_id": cid, "syscall": "execveat",
+                    "errno": 1, "frame_hex": "4558455201000000",
+                }
+                require(export == {"guest_errno": expected_fault} and type(export["guest_errno"]["errno"]) is int,
+                        "invalid guest fault publication")
+                save(out / "guest-errno.json", expected_fault)
+                mark("container_created")
             serial.send({"stop": True})
             mark("unproven")
             return "unproven"
@@ -358,51 +441,46 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
             save(out / "liveness.json", {"reply": reply, "task": record["task"],
                                         "event_id": record["event_id"]})
             mark("same_task_replied")
-        elif pod_job.get("echo_probe", False):
-            # This optional probe exercises the encrypted echo image's fast path.
-            # It does not authorize an attempt or contribute to its verdict.
-            scope = network["pod"]
-            prefix = ["kubectl", "--kubeconfig", pod_job["kubeconfig"], "-n", scope["namespace"]]
-            fresh = secrets.token_bytes(32)
-            for check_point in ("before", "after"):
-                observed = run_json([*prefix, "get", "pod", scope["name"], "-o", "json"])
-                require(observed["metadata"]["uid"] == scope["uid"], "Pod changed during echo probe")
-                if check_point == "before":
-                    with child([*prefix, "attach", "-i", "-c", scope["container_name"], scope["name"]],
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as attach:
-                        with attach.stdin, attach.stdout:
-                            attach.stdin.write(fresh)
-                            attach.stdin.close()
-                            reply = bytearray()
-                            until = time.monotonic() + 45
-                            while len(reply) < len(fresh):
-                                left = until - time.monotonic()
-                                require(left > 0 and select.select([attach.stdout], [], [], left)[0],
-                                        "Pod echo probe timed out")
-                                chunk = os.read(attach.stdout.fileno(), len(fresh) - len(reply))
-                                require(chunk, "Pod echo probe ended early")
-                                reply.extend(chunk)
-                            require(reply == fresh, "Pod echo probe failed")
-            save(out / "liveness.json", {"pod_uid": scope["uid"], "container_id": cid,
-                                        "event_id": record["event_id"], "reply": fresh.hex()})
-            mark("same_task_replied")
+        else:
+            require(archive is not None, "Pod execution requires durable delivery")
         if archive is not None:
             from archive_delivery import deliver_archive, enrollment
             verified = run_json([verifier, "replay-archive", verifier_policy, out / "intent.json",
                                  out / "expected-exec.json", out / "pack.json"])
             if network:
+                wait_running(pod_job, network["pod"], cid, time.monotonic() + 30)
                 pod, observations = pod_binding.observe(pod_job, config["caa"].get("readback"), cid)
                 caa, sandbox = observations["caa"], observations["sandbox"]
                 arm = readback(caa["resource_id"], azure["image_id"], azure["location"], azure["sku"],
                                managed_identity=True, client_id=azure["client_id"])
                 current, listed = observations["container"], observations["listed"]
-                require(caa["forwarder_sha384"] == network["forwarder_sha384"], "CAA forwarder changed")
+                pod_binding.confirm(network, pod_job["selection"], pod, observations, arm, int(time.time()))
                 pod_binding.check(network, pod_job["selection"], pod, sandbox, current, listed,
                                   arm, export, verified, int(time.time()))
                 mark("cri_pod_verified")
             registered = enrollment(intent, expected, verified)
             ack = deliver_archive(archive, out, read(Path(verifier_policy))["trust"], registered, serial)
             save(out / "archive-ack.json", ack)
+            mark("guest_acknowledged")
+        if network:
+            try:
+                if pod_job.get("echo_probe", False):
+                    probe = {"pod_uid": network["pod"]["uid"], "container_id": cid,
+                             "event_id": record["event_id"]}
+                    try:
+                        reply = echo(pod_job, network["pod"], cid)
+                    except (RuntimeError, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+                        save(out / "liveness.json", dict(probe, status="FAIL"))
+                        mark("echo_failed")
+                    else:
+                        save(out / "liveness.json", dict(probe, reply=reply, status="PASS"))
+                        mark("same_task_replied")
+            finally:
+                pod_binding.audit("stop.request", attempt=attempt_id)
+                serial.send({"stop": True})
+                pod_binding.audit("stop.sent", attempt=attempt_id)
+                mark("stop_sent")
+            return "exec_committed"
         if not network:
             subprocess.run(rpc("remove"), check=True, capture_output=True, timeout=45)
         serial.send({"stop": True})
@@ -431,6 +509,8 @@ def execute(config, out):
     attempt_id = (read(out / ("pod-binding.json" if config.get("pod") else "caa-binding.json"))["attempt_id"]
                   if config.get("caa") is not None else config["attempt_id"])
     result = {"attempt_id": attempt_id, "status": verdict, "private_control_closed": True}
+    if config.get("pod", {}).get("echo_probe") and verdict == "exec_committed":
+        result["liveness"] = read(out / "liveness.json")["status"]
     save(out / "result.json", result)
     return result
 
@@ -444,7 +524,8 @@ def main():
     config = read(args.job)
     if config.get("pod"):
         from pod_session import reconcile
-        reconcile(config, args.out)
+        result = reconcile(config, args.out)
+        require(result.get("liveness") != "FAIL", "AKS echo failed after confirmed delivery")
     else:
         execute(config, args.out)
 

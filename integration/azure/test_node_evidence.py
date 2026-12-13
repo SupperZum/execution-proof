@@ -7,6 +7,8 @@ import threading
 import unittest
 
 from node_evidence import collect, Handler, PrivateServer, query
+from unittest.mock import patch
+import importlib
 from test_tls_api import issue
 from cryptography.hazmat.primitives import hashes
 
@@ -25,11 +27,17 @@ class NodeEvidenceTest(unittest.TestCase):
                      "inspect": {"status": {"id": self.cid, "metadata": {"name": "app"},
                                  "imageRef": "sha256:" + "1" * 64,
                                  "labels": {"io.kubernetes.pod.uid": self.uid}}}}
+        task = self.docs["inspect"]["status"]
+        task.update(image={"image": "acr/app@sha256:" + "1"*64}, state="CONTAINER_RUNNING")
+        task["metadata"]["attempt"] = 0
+        self.docs["ps"]["containers"][0].update(task)
         node_data = self.root / "cli.json"
         node_data.write_text(json.dumps(self.docs))
         cli = self.root / "cri-fixture"
         cli.write_text("#!/usr/bin/python3\nimport json,sys\nfrom pathlib import Path\n"
-                       "print(json.dumps(json.loads(Path(__file__).with_name('cli.json').read_text())[sys.argv[3]]))\n")
+                       "row=json.loads(Path(__file__).with_name('cli.json').read_text())[sys.argv[3]]\n"
+                       "if '_fixture_error' in row: sys.exit(row['_fixture_error'])\n"
+                       "print(json.dumps(row))\n")
         cli.chmod(0o700)
         (self.root / self.sid).mkdir()
         self.apf = self.root / self.sid / "apf.json"
@@ -79,12 +87,78 @@ class NodeEvidenceTest(unittest.TestCase):
                         "key": str(self.root / (identity + ".key"))}))
                     return dest
                 self.assertEqual(query(endpoint("controller"), self.uid)["forwarder"], self.apf.read_text())
-                self.assertEqual(set(query(endpoint("reader"), self.uid)), {"caa", "sandbox"})
+                self.assertEqual(set(query(endpoint("reader"), self.uid)), {"caa", "sandbox", "listed"})
                 current = query(endpoint("controller"), self.uid, self.cid)
                 self.assertEqual(current["container"]["status"]["id"], self.cid)
                 self.assertNotIn("forwarder", current)
                 with self.assertRaises(ValueError):
                     query(endpoint("other"), self.uid)
+
+                def rejected(phase, reason, *, cid=None):
+                    with self.assertLogs("node_evidence", "WARNING") as caught:
+                        with self.assertRaisesRegex(ValueError, f"HTTP 409, {phase}/{reason}"):
+                            query(endpoint("controller"), self.uid, cid)
+                    self.assertIn(self.uid, caught.output[0])
+                    self.assertNotIn("fixture-only", caught.output[0])
+
+                def set_row(command, value):
+                    docs = dict(self.docs)
+                    if command:
+                        docs[command] = value
+                    (self.root / "cli.json").write_text(json.dumps(docs))
+
+                node = dict(uid="node", bootID=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+                with patch.dict(server.cfg, node=node):
+                    with patch.dict(self.docs["inspectp"]["status"], state="SANDBOX_READY"):
+                        set_row("ps", {"containers":[]})
+                        task = self.docs["ps"]["containers"][0]
+                        with patch("node_evidence.subprocess.check_output", return_value=json.dumps(task).encode()) as metadata:
+                            independent = query(endpoint("reader"),self.uid,nonce="a"*64)
+                            self.assertEqual(independent["pending"],task)
+                            self.assertEqual(independent["nonce"],"a"*64)
+                            self.assertNotIn("forwarder",independent)
+                            self.assertEqual(metadata.call_args.args[0],["/usr/bin/cid-reader",self.uid,self.sid])
+                            with patch.dict(node,bootID="replacement"):
+                                rejected("ListContainers","boot_changed")
+                            with self.assertRaisesRegex(ValueError,"invalid"):
+                                query(endpoint("reader"),self.uid)
+                set_row("pods", {"items": []})
+                rejected("ListPodSandbox", "absent")
+                foreign = {"id": self.sid, "metadata": {"uid": "another", "namespace": "jobs"}}
+                set_row("pods", {"items": [foreign]})
+                rejected("ListPodSandbox", "identity_mismatch")
+                set_row("inspectp", {"_fixture_error": "rpc error: code = DeadlineExceeded desc = fixture-only"})
+                rejected("PodSandboxStatus", "cri_deadline")
+
+                controller = importlib.import_module("compute-attempt")
+                config = {"work": self.root, "pod": {"job_id":"accept-a","selection": {"uid": self.uid, "image":"img","container_name":"app","sandbox_id":self.sid},
+                          "node_tls": endpoint("controller"), "node_name": "node", "kubeconfig": "fixture"},
+                          "caa": {}}
+                keys = self.root / "keys"
+                keys.mkdir()
+                (keys / "server.key").write_text("fixture-only")
+                from unittest.mock import Mock
+                serial = Mock()
+                serial.receive.side_effect = [{}, {}, {"container_id": self.cid}]
+                pod_readback = {"metadata": {"uid": self.uid, "name":"api", "namespace":"jobs"}, "spec": {"nodeName": "node", "containers":[{"name":"app","image":"img"}]}}
+                config["pod"]["selection"].update(namespace="jobs", name="api")
+                with patch.object(controller.pod_binding, "run", return_value=pod_readback):
+                    with self.assertRaisesRegex(ValueError, "HTTP 409, PodSandboxStatus/cri_deadline"):
+                        controller.run_attempt(config, self.root, serial, None, "127.0.0.1")
+                self.assertEqual(serial.receive.call_count, 3)
+
+                set_row(None, None)
+                self.receipt.unlink()
+                rejected("CAAReadback", "file_missing")
+                self.publish()
+                self.apf.write_text("changed")
+                rejected("APFReadback", "identity_mismatch")
+                set_row("ps", {"containers": []})
+                rejected("ListContainers", "absent", cid=self.cid)
+                set_row("ps", {"containers": [{"id": self.cid, "podSandboxId": "e" * 64}]})
+                rejected("ListContainers", "identity_mismatch", cid=self.cid)
+                set_row("inspect", {"_fixture_error": "rpc error: code = NotFound desc = fixture-only"})
+                rejected("ContainerStatus", "cri_not_found", cid=self.cid)
             finally:
                 server.shutdown()
                 thread.join()

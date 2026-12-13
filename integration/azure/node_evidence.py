@@ -23,11 +23,11 @@ from tls_api import Endpoint, PrivateServer
 ID = re.compile(r"[0-9a-f]{64}")
 MAX_FRAME = 256 << 10
 LOG = logging.getLogger(__name__)
-PHASES = {"ListPodSandbox", "PodSandboxStatus", "CAAReadback", "APFReadback",
+PHASES = {"ContainerMetadata", "ListPodSandbox", "PodSandboxStatus", "CAAReadback", "APFReadback",
           "ListContainers", "ContainerStatus", "Response"}
 REASONS = {"absent", "identity_mismatch", "ambiguous", "invalid", "file_missing",
            "io_error", "cri_failed", "cri_timeout", "cri_deadline", "cri_not_found",
-           "too_large"}
+           "too_large", "metadata_missing", "cri_forbidden", "metadata_timeout", "boot_changed"}
 
 
 class EvidenceError(ValueError):
@@ -36,13 +36,13 @@ class EvidenceError(ValueError):
         self.reason = reason
 
 
-def query(config, uid, container=None):
+def query(config, uid, container=None, *, nonce=None):
     uuid_text(uid)
     if container is not None and not ID.fullmatch(container):
         raise ValueError("invalid CRI selector")
     path = f"/v1/pods/{uid}" + (f"/containers/{container}" if container else "")
     with closing(Endpoint(Path(config)).connection()) as conn:
-        conn.request("GET", path)
+        conn.request("GET", path, headers={"X-Enrollment-Nonce":nonce} if nonce else {})
         response = conn.getresponse()
         data = response.read(MAX_FRAME + 1)
         if response.status != 200 or len(data) > MAX_FRAME:
@@ -71,6 +71,8 @@ def collect(cfg, uid, cid, run, *, public_only=False, trace=None):
     trace["phase"] = "ListPodSandbox"
     rows = run("pods", "--namespace", cfg["namespace"], "--label", f"io.kubernetes.pod.uid={uid}",
                "-o", "json")["items"]
+    if len(rows) > 1:
+        raise EvidenceError("ambiguous")
     selected = [r for r in rows if r["metadata"]["uid"] == uid and r["metadata"]["namespace"] == cfg["namespace"]]
     if not selected:
         raise EvidenceError("identity_mismatch" if rows else "absent")
@@ -83,9 +85,19 @@ def collect(cfg, uid, cid, run, *, public_only=False, trace=None):
     # Verbose status queries the task through the shim while guest CreateContainer
     # may be waiting for this readback. The identity fields are in standard status.
     status = run("inspectp", "--quiet", "-o", "json", sid)["status"]
-    meta = {key: status["metadata"][key] for key in ("name", "namespace", "uid")}
-    if (status["id"] != sid or meta["namespace"] != cfg["namespace"] or meta["uid"] != uid
-            or any(meta[key] != selected[0]["metadata"][key] for key in meta)):
+    meta = {}
+    for key in ("name","namespace","uid"):
+        original = selected[0]["metadata"].get(key)
+        actual = status.get("metadata", {}).get(key)
+        if not original or not actual or actual != original:
+            trace.update(field=key, mismatch="missing" if not original or not actual else "conflict")
+            raise EvidenceError("identity_mismatch")
+        meta[key] = actual
+    if status.get("id") != sid:
+        trace["field"] = "sandbox_id"
+        raise EvidenceError("identity_mismatch")
+    if "node" in cfg and status.get("state")!="SANDBOX_READY":
+        trace["field"] = "sandbox_state"
         raise EvidenceError("identity_mismatch")
     if status.get("state") in ("SANDBOX_READY", "SANDBOX_NOTREADY"):
         trace["sandbox_state"] = status["state"]
@@ -95,7 +107,42 @@ def collect(cfg, uid, cid, run, *, public_only=False, trace=None):
     if caa["sandbox_id"] != sid:
         raise EvidenceError("identity_mismatch")
     result = {"caa": caa, "sandbox": {"status": {"id": sid, "metadata": meta}}}
-    if cid is None and public_only:
+    # ListContainers is a store read. Never query a pending task through
+    # the shim while its CreateContainer is waiting for enrollment.
+    trace["phase"] = "ListContainers"
+    records = run("ps", "-a", "--pod", sid, "-o", "json")["containers"]
+    trace["listed"] = len(records)
+    if "node" in cfg:
+        node = cfg["node"]
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if boot != node["bootID"]:
+            raise EvidenceError("boot_changed")
+        result["node"] = node
+        trace.update(node_uid=node["uid"], boot_id=boot)
+        if public_only and cid is None and not records:
+            trace["phase"] = "ContainerMetadata"
+            try:
+                raw = subprocess.check_output(["/usr/bin/cid-reader", uid, sid], timeout=4,
+                                              stderr=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                raise EvidenceError("metadata_timeout") from None
+            except subprocess.CalledProcessError as error:
+                trace["helper_code"] = error.returncode
+                raise EvidenceError("metadata_missing") from None
+            result["pending"] = json.loads(raw)
+    if len(records) > 1:
+        raise EvidenceError("ambiguous")
+
+    def project(task):
+        return {**({"imageId": task["imageId"]} if "imageId" in task else {}),
+                "id": task["id"], "imageRef": task["imageRef"],
+                "image": {"image": task["image"]["image"]},
+                "metadata": {key: task["metadata"][key] for key in ("name", "attempt")},
+                "labels": {"io.kubernetes.pod.uid": task["labels"]["io.kubernetes.pod.uid"]}}
+
+    if cid is None:
+        result["listed"] = {"containers": [dict(project(r), podSandboxId=r["podSandboxId"]) for r in records]}
+    if cid is None and public_only and "node" not in cfg:
         return result
     if cid is None:
         trace["phase"] = "APFReadback"
@@ -105,12 +152,12 @@ def collect(cfg, uid, cid, run, *, public_only=False, trace=None):
         forwarder = json.loads(apf)
         if not isinstance(forwarder, dict) or forwarder.get("tls-server-key"):
             raise ValueError("node evidence requires the pre-enrolled relay TLS profile")
-        result["forwarder"] = apf.decode("utf-8")
+        if not public_only:
+            result["forwarder"] = apf.decode("utf-8")
     else:
         if not ID.fullmatch(cid):
             raise ValueError("invalid container selector")
         trace["phase"] = "ListContainers"
-        records = run("ps", "-a", "--pod", sid, "-o", "json")["containers"]
         matches = [r for r in records if r["id"] == cid and r["podSandboxId"] == sid]
         if not matches:
             foreign = any(r["id"] == cid for r in records)
@@ -118,12 +165,11 @@ def collect(cfg, uid, cid, run, *, public_only=False, trace=None):
         if len(matches) != 1:
             raise EvidenceError("ambiguous")
         trace["phase"] = "ContainerStatus"
-        task = run("inspect", "-o", "json", cid)["status"]
+        task = run("inspect", "--quiet", "-o", "json", cid)["status"]
         if task["id"] != cid or task["labels"]["io.kubernetes.pod.uid"] != uid:
             raise EvidenceError("identity_mismatch")
-        result["container"] = {"status": {"id": cid, "imageRef": task["imageRef"],
-            "metadata": {"name": task["metadata"]["name"]}, "labels": {"io.kubernetes.pod.uid": uid}}}
-        result["listed"] = {"containers": [{"id": cid, "podSandboxId": sid}]}
+        result["container"] = {"status": dict(project(task), state=task["state"])}
+        result["listed"] = {"containers": [dict(project(matches[0]), podSandboxId=sid)]}
     return result
 
 
@@ -154,6 +200,8 @@ def run_cri(cfg, *args):
             if child.wait(timeout=max(0, deadline - time.monotonic())):
                 if b"code = DeadlineExceeded" in err:
                     raise EvidenceError("cri_deadline")
+                if b"PermissionDenied" in err:
+                    raise EvidenceError("cri_forbidden")
                 if b"code = NotFound" in err:
                     raise EvidenceError("cri_not_found")
                 raise EvidenceError("cri_failed")
@@ -179,16 +227,32 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(404)
         uid, cid = match.groups()
         cfg = self.server.cfg
-        trace = {"uid": uid, "container": cid, "phase": "ListPodSandbox"}
+        trace = {"unix_ns": time.time_ns(), "uid": uid, "container": cid, "phase": "ListPodSandbox"}
         started = time.monotonic()
         try:
             result = collect(cfg, uid, cid, lambda *args: run_cri(cfg, *args),
                              public_only=public_only, trace=trace)
+            if public_only and not cid and "node" in cfg:
+                nonce = self.headers.get("X-Enrollment-Nonce")
+                if not ID.fullmatch(nonce or ""):
+                    raise EvidenceError("invalid")
+                result["nonce"] = nonce
+                trace["nonce"] = nonce
+                trace["cid_source"] = "containerd" if "pending" in result else "ListContainers"
+                if result.get("pending", {}).get("oci_sha256"):
+                    trace["oci_sha256"] = result["pending"]["oci_sha256"]
+                candidate = result.get("pending") or result["listed"]["containers"][0]
+                if ID.fullmatch(candidate["id"]):
+                    trace["container"] = candidate["id"]
             trace["phase"] = "Response"
             wire = json.dumps(result, separators=(",", ":")).encode()
             if len(wire) > MAX_FRAME:
                 raise EvidenceError("too_large")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            if isinstance(exc, KeyError) and exc.args[0] in {
+                    "id","name","namespace","uid","metadata","status","items","containers","imageRef","image",
+                    "podSandboxId","attempt","labels","io.kubernetes.pod.uid","sandbox_id","forwarder_sha384"}:
+                trace.update(field=exc.args[0],mismatch="missing")
             if isinstance(exc, EvidenceError):
                 reason = exc.reason
             elif isinstance(exc, FileNotFoundError) and trace["phase"] in {"CAAReadback", "APFReadback"}:
@@ -204,8 +268,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if not public_only:
-            LOG.info("node evidence HTTP 200 %s",
+        if public_only:
+            trace["source"] = "issuer"
+        LOG.info("node evidence HTTP 200 %s",
                      json.dumps(dict(trace, elapsed_ms=round((time.monotonic() - started) * 1000))))
         self.send_response(200)
         self.send_header("Content-Length", str(len(wire)))

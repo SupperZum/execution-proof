@@ -10,7 +10,7 @@ controller = importlib.import_module("compute-attempt")
 
 
 class ComputeAttemptTest(unittest.TestCase):
-    def reject_after_authorization(self, work, stage, expected=None):
+    def reject_after_authorization(self, work, stage, expected=None, early=False):
         out = work / "attempt"
         out.mkdir()
         keys = work / "keys"
@@ -39,9 +39,11 @@ class ComputeAttemptTest(unittest.TestCase):
         serial = Mock()
         serial.receive.side_effect = [
             {},
-            {"preparation": "fixture"},
+            ("azure-snp-key-release", {"preparation": "fixture"}),
             ("azure-snp-rejected", {"stage": stage, "ignored": "unexpected field"}),
         ]
+        if early:
+            serial.receive.side_effect = [{}, ("azure-snp-rejected", {"stage": stage, "extra": "private"})]
         with patch.object(controller, "run_json", side_effect=[intent, challenge, capsule, {}]), \
                 patch.object(controller.time, "sleep"):
             return controller.run_attempt(config, out, serial, None, "10.0.0.1")
@@ -85,3 +87,27 @@ class ComputeAttemptTest(unittest.TestCase):
         with os.fdopen(read_fd, "rb") as stream:
             with self.assertRaisesRegex(RuntimeError, "bootstrap bridge did not start"):
                 controller.wait_bridge_ready(stream)
+
+    def test_early_guest_rejection_records_only_stage(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with self.assertRaisesRegex(RuntimeError, "early Azure guest rejection"):
+                self.reject_after_authorization(work, "sandbox_verify", early=True)
+            self.assertEqual(controller.read(work / "attempt/guest-rejection.json"), {"stage": "sandbox_verify"})
+
+    def test_attach_rechecks_running_identity(self):
+        scope = dict(namespace="jobs", name="app", uid="pod", node="worker", container_name="app")
+        row = dict(name="app", restartCount=0, containerID="containerd://cid", state={"running": {}})
+        def pod(item):
+            return dict(metadata=scope, spec=dict(nodeName="worker"),
+                        status=dict(phase="Running", containerStatuses=[item]))
+        child = controller.child
+        for after in (row, dict(row, restartCount=1), dict(row, containerID="containerd://other")):
+            with patch.object(controller, "run_json", side_effect=[pod(row), pod(after)]) as status, \
+                    patch.object(controller, "child", side_effect=lambda args, **kw: child(["cat"], **kw)):
+                if after is row:
+                    self.assertEqual(len(controller.echo({"kubeconfig": "fixture"}, scope, "cid")), 64)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "selected task changed"):
+                        controller.echo({"kubeconfig": "fixture"}, scope, "cid")
+                self.assertEqual(status.call_count, 2)

@@ -3,6 +3,8 @@ import argparse
 import json
 from pathlib import Path
 import secrets
+import re
+import sys
 import sqlite3
 from contextlib import closing
 import subprocess
@@ -12,20 +14,63 @@ from arm_identity import readback, uuid_text
 from caa_binding import _attempt_id, bind_caa, digest_syntax, identifier, recheck_arm
 
 
+def audit(source, **fields):
+    # Only public identifiers and fixed status codes, never a request body or APF.
+    safe = {k: v for k, v in fields.items() if v is not None and
+            (type(v) is int or isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", v))}
+    print(json.dumps(dict(source=source, unix_ns=time.time_ns(), **safe)), file=sys.stderr, flush=True)
+
+
+def compare(source, actual, expected):
+    failures = []
+    for field, value in expected.items():
+        if field not in actual:
+            failures.append(field + "=missing")
+        elif actual[field] != value or type(actual[field]) is not type(value):
+            failures.append(field + "=conflict")
+    if failures:
+        raise ValueError(f"{source} at {time.time_ns()}: " + ", ".join(failures))
+
+
+def selected_pod(selection, pod):
+    meta = pod.get("metadata", {})
+    for field in ("uid", "name", "namespace", "container_name", "image"):
+        if not selection.get(field):
+            raise ValueError("selection." + field + "=missing")
+    compare("kubernetes.metadata", meta, {k: selection[k] for k in ("uid","namespace","name")})
+    if meta.get("deletionTimestamp") is not None:
+        audit("kubernetes.metadata", uid=meta["uid"], deletionTimestamp=meta["deletionTimestamp"])
+        raise ValueError("kubernetes.metadata.deletionTimestamp=present")
+    spec = pod.get("spec", {})
+    containers = spec.get("containers", [])
+    if len(containers) != 1:
+        raise ValueError("kubernetes.spec.containers=ambiguous_or_missing")
+    compare("kubernetes.container", containers[0], {"name":selection["container_name"], "image":selection["image"]})
+    return spec
+
+
 def pod_scope(selection, pod, sandbox):
-    meta = pod["metadata"]
-    cri = sandbox["status"]
-    if (meta.get("deletionTimestamp") or
-            any(meta[k] != selection[k] or cri["metadata"][k] != selection[k]
-                for k in ("name", "namespace", "uid"))):
-        raise ValueError("Pod selection, Kubernetes API and CRI sandbox differ")
+    spec = selected_pod(selection, pod)
+    cri = sandbox.get("status", {})
+    compare("cri.metadata", cri.get("metadata", {}), {k: selection[k] for k in ("uid","namespace","name")})
+    compare("cri.sandbox", cri, {"id":selection["sandbox_id"]})
+    compare("kubernetes.spec", {"hostname":spec.get("hostname", selection["name"]), **spec},
+            {"hostname":selection["name"], "restartPolicy":"Never"})
     uuid_text(selection["uid"])
     digest = digest_syntax(selection["manifest_sha256"], 64)
-    images = [c["image"] for c in pod["spec"]["containers"]
-              if c["name"] == selection["container_name"]]
-    if len(images) != 1 or not images[0].endswith("@sha256:" + digest):
-        raise ValueError("Pod does not pin the selected container image")
-    return {field: identifier(selection[field]) for field in
+    if not selection.get("internal_image"):
+        raise ValueError("selection.internal_image=missing")
+    for key in ("image", "internal_image"):
+        if not selection[key].endswith("@sha256:" + digest):
+            raise ValueError("selection." + key + "=manifest_conflict")
+    if not spec.get("nodeName"):
+        raise ValueError("kubernetes.spec.nodeName=missing")
+    # A qualified AKS run pins the config in the selected single-platform manifest.
+    # Historical enrollments retain their original wire bytes and attempt IDs.
+    config = {}
+    if "config_sha256" in selection:
+        config["config_sha256"] = digest_syntax(selection["config_sha256"], 64)
+    return config | {"image": selection["image"], "internal_image": selection["internal_image"]} | {field: identifier(selection[field]) for field in
             ("name", "namespace", "uid", "container_name", "manifest_sha256")} | {
                 "sandbox_id": identifier(cri["id"]), "node": identifier(pod["spec"]["nodeName"])}
 
@@ -53,6 +98,60 @@ def enroll(state, job_id, selection, pod, sandbox, caa, arm, container_id, peer,
         return binding
 
 
+def check_container(scope, cid, listed, container=None):
+    rows = listed["containers"]
+    if not rows:
+        raise ValueError("cri.ListContainers=empty")
+    if len(rows) != 1:
+        raise ValueError("cri.ListContainers=ambiguous")
+    compare("cri.list", rows[0], {"podSandboxId":scope["sandbox_id"]})
+    for source, task in [("list", rows[0])] + ([("status", container["status"])] if container else []):
+        compare("cri." + source, task, {"id":cid})
+        compare("cri." + source + ".metadata", task.get("metadata", {}), {"name":scope["container_name"],"attempt":0})
+        compare("cri." + source + ".labels", task.get("labels", {}), {"io.kubernetes.pod.uid":scope["uid"]})
+        compare("cri." + source, task.get("image", {}), {"image":scope["image"]})
+        # containerd 2.3 uses the config digest for ListContainers and the
+        # repository digest for ContainerStatus. Never substitute one for the other.
+        refs = (scope["image"], "sha256:" + scope["manifest_sha256"])
+        if "config_sha256" in scope:
+            config = "sha256:" + scope["config_sha256"]
+            if source == "list":
+                refs = (config,)
+            if "imageId" in task:
+                compare("cri." + source, task, {"imageId": config})
+        if task.get("imageRef") not in refs:
+            raise ValueError("cri." + source + ".imageRef=missing_or_conflict")
+
+
+def running(scope, pod, cid):
+    meta = pod.get("metadata", {})
+    compare("kubernetes.running", meta, {k:scope[k] for k in ("uid","name","namespace")})
+    if meta.get("deletionTimestamp") is not None:
+        raise ValueError("kubernetes.running.deletionTimestamp=present")
+    compare("kubernetes.spec",pod.get("spec", {}),{"nodeName":scope["node"]})
+    status = pod.get("status", {})
+    compare("kubernetes.status",status,{"phase":"Running"})
+    matches = [r for r in status.get("containerStatuses", []) if r.get("name")==scope["container_name"]]
+    if len(matches)!=1:
+        raise ValueError("kubernetes.status.containerStatuses=ambiguous_or_missing")
+    compare("kubernetes.status.container",matches[0],{"containerID":"containerd://"+cid,"restartCount":0})
+    if not isinstance(matches[0].get("state",{}).get("running"),dict):
+        raise ValueError("kubernetes.status.running=missing")
+
+
+def confirm(binding, selection, pod, observed, arm, now):
+    scope = pod_scope(selection, pod, observed["sandbox"])
+    vm, caa = binding["caa"], observed["caa"]
+    recheck_arm(vm, arm, now)
+    compare("caa", caa, {k: vm[k] for k in ("resource_id","vm_id","sandbox_id","image_version_id","private_ip")})
+    compare("caa", caa, {"forwarder_sha384":binding["forwarder_sha384"]})
+    compare("cri.status", observed["container"]["status"], {"state":"CONTAINER_RUNNING"})
+    if scope != binding["pod"]:
+        raise ValueError("enrollment.pod=conflict")
+    check_container(scope, vm["container_id"], observed["listed"], observed["container"])
+    running(scope, pod, vm["container_id"])
+
+
 def check(binding, selection, pod, sandbox, container, listed, arm, pack, verified, now):
     scope = pod_scope(selection, pod, sandbox)
     vm = binding["caa"]
@@ -61,14 +160,8 @@ def check(binding, selection, pod, sandbox, container, listed, arm, pack, verifi
     cid = vm["container_id"]
     attempt = _attempt_id(b"qlad.azure-snp.pod-attempt.v1",
                           {k: v for k, v in binding.items() if k != "attempt_id"})
-    status = container["status"]
-    rows = [r for r in listed["containers"] if r["id"] == cid]
-    image_ref = status["imageRef"].split("@")[-1]
+    check_container(scope, cid, listed, container)
     if (scope != binding["pod"] or scope["sandbox_id"] != vm["sandbox_id"]
-            or len(rows) != 1 or rows[0]["podSandboxId"] != scope["sandbox_id"]
-            or status["id"] != cid or status["metadata"]["name"] != scope["container_name"]
-            or status["labels"].get("io.kubernetes.pod.uid") != scope["uid"]
-            or image_ref != "sha256:" + scope["manifest_sha256"]
             or pack["signed_intent"]["statement"]["selected_manifest_sha256"] != scope["manifest_sha256"]
             or pack["signed_intent"]["statement"]["attempt_id"] != attempt
             or verified["attempt_id"] != attempt or binding["attempt_id"] != attempt
@@ -78,20 +171,28 @@ def check(binding, selection, pod, sandbox, container, listed, arm, pack, verifi
 
 
 def run(*cmd):
-    return json.loads(subprocess.check_output(cmd, timeout=30))
+    return json.loads(subprocess.check_output(cmd, timeout=30, stderr=subprocess.DEVNULL))
 
 
-def observe(job, caa_file, cid=None):
+def observe(job, caa_file, cid=None, *, nonce=None):
     selected = job["selection"]
     pod = run("kubectl", "--kubeconfig", job["kubeconfig"], "--namespace", selected["namespace"],
               "get", "pod", selected["name"], "-o", "json")
-    if pod["metadata"]["uid"] != selected["uid"]:
-        raise ValueError("selected Pod was replaced")
+    audit("kubernetes.get", job=job["job_id"], uid=selected["uid"], cid=cid,
+          resourceVersion=pod.get("metadata", {}).get("resourceVersion"))
+    selected_pod(selected, pod)
     if job.get("node_tls"):
         from node_evidence import query
         if pod["spec"]["nodeName"] != job["node_name"]:
             raise ValueError("node evidence endpoint belongs to a different node")
-        observed = query(job["node_tls"], selected["uid"], cid)
+        observed = query(job["node_tls"], selected["uid"], cid, nonce=nonce)
+        if "node_identity" in job:
+            compare("node", observed.get("node", {}), job["node_identity"])
+            if nonce is not None:
+                compare("node", observed, {"nonce":nonce})
+        audit("node", job=job["job_id"], uid=selected["uid"], sandbox=selected["sandbox_id"],
+              node_uid=observed.get("node", {}).get("uid"), boot=observed.get("node", {}).get("bootID"),
+              vm=observed["caa"].get("vm_id"), count=len(observed["listed"]["containers"]))
     else:
         caa = json.loads(Path(caa_file).read_bytes())
         cri = ["crictl", "--runtime-endpoint", job["cri_endpoint"]]

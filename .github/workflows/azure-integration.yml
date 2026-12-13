@@ -34,13 +34,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: qlad-secure/guest-components
-          ref: 322cb67da3112ef250e6ef4d8492569227c04a15
+          ref: 7a0f671aa0eac17d81e4c027c470e5f4d55c2189
           path: guest-components-prepared-dev
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: SupperZum/kata-containers
-          ref: b2e129812ad69de0a72acb96af5ce78488e4ed54
+          ref: 49cf56cc8dd251610ea8d3a0500801ec0ab8be0e
           path: kata-launch-dev
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: qlad-secure/cloud-api-adaptor
-          ref: 3dd8c2df457e4b8305602417ee6b4db001f102ff
+          ref: 7cc951109685edb3f8717ae83161656b4404d090
           path: cloud-api-adaptor
           persist-credentials: false
       - name: Install component build dependencies
@@ -66,6 +66,12 @@ jobs:
       - name: Build the Azure Kata agent
         working-directory: kata-launch-dev/src/agent
         run: cargo +1.99.1 build --locked -p kata-agent --no-default-features --features azure-snp-proof-startup --bin kata-agent-gcp-proof --bin kata-azure-compute-rpc
+      - name: Test Azure permit timing and registry selection
+        working-directory: guest-components-prepared-dev
+        run: cargo +1.99.1 test --locked -p confidential-data-hub --no-default-features --features azure-snp-production,bin,ttrpc,kms_unwrap --lib azure_permit_tests
+      - name: Test the Kata sandbox projection
+        working-directory: kata-launch-dev/src/agent
+        run: cargo +1.99.1 test --locked -p kata-agent --no-default-features --features azure-snp-proof-startup --bin kata-agent-gcp-proof gcp_sandbox_projection
       - name: Install Intel quote verification libraries
         run: |
           curl -fsSL https://download.01.org/intel-sgx/sgx_repo/ubuntu/intel-sgx-deb.key -o intel.key
@@ -90,3 +96,6 @@ jobs:
       - name: Test the Azure pod network helper
         working-directory: cloud-api-adaptor/src/cloud-api-adaptor
         run: go test -mod=readonly -race ./cmd/azure-pod-network
+      - name: Test lifecycle fencing and Azure PeerPod recovery
+        working-directory: cloud-api-adaptor/src/cloud-api-adaptor
+        run: go test -mod=readonly -race ./pkg/adaptor/cloud ./pkg/adaptor/k8sops -run 'Lifecycle|AzureSNP'

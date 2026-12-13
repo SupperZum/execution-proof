@@ -16,8 +16,9 @@ class PodEnrollmentTest(unittest.TestCase):
         root = "/subscriptions/299ba607-1381-4482-af31-8c49af5e207f/resourcegroups/app/providers/microsoft.compute/"
         self.selection = {"name": "api", "namespace": "jobs", "uid": "53041ede-d031-11ee-a506-0242ac120004",
                           "container_name": "app", "manifest_sha256": "ab"*32}
+        self.selection.update(sandbox_id="sandbox-a", image="registry/repo@sha256:"+"ab"*32, internal_image="private/app@sha256:"+"ab"*32)
         meta = {k: self.selection[k] for k in ("name","namespace","uid")}
-        self.pod = {"metadata": meta.copy(), "spec": {"nodeName": "node-a", "containers": [
+        self.pod = {"metadata": meta.copy(), "spec": {"nodeName": "node-a", "restartPolicy":"Never", "containers": [
             {"name":"app","image":"registry/repo@sha256:"+"ab"*32}]}}
         self.sandbox = {"status":{"metadata":meta.copy(),"id":"sandbox-a"}}
         self.vm = {"resource_id":root+"virtualmachines/api","vm_id":"53041ede-d031-11ee-a506-0242ac120002"}
@@ -69,7 +70,10 @@ class PodEnrollmentTest(unittest.TestCase):
         b = self.enroll()
         container = {"status":{"id":"cid","metadata":{"name":"app"},"labels":{
             "io.kubernetes.pod.uid":self.selection["uid"]},"imageRef":"repo@sha256:"+"ab"*32}}
-        listed = {"containers":[{"id":"cid","podSandboxId":"sandbox-a"}]}
+        task = container["status"]
+        task.update(image={"image": self.selection["image"]}, imageRef=self.selection["image"])
+        task["metadata"]["attempt"] = 0
+        listed = {"containers":[dict(task, podSandboxId="sandbox-a")]}
         pack = {"signed_intent":{"statement":{"attempt_id":b["attempt_id"],"selected_manifest_sha256":"ab"*32}},
                 "execution":{"record":{"task":{"container_id":"cid"},"event_id":"1"*64}}}
         verdict = {"attempt_id":b["attempt_id"],"claim":"exec_committed","status":"verified_exec","event_id":"1"*64}
@@ -84,3 +88,51 @@ class PodEnrollmentTest(unittest.TestCase):
             obj[path[-1]]="different"
             with self.assertRaises(ValueError):
                 check(*changed)
+
+    def test_wrong_enrolled_sandbox_or_repository(self):
+        for field in ("sandbox_id", "image"):
+            old = self.selection[field]
+            self.selection[field] = "another-" + old
+            with self.assertRaises(ValueError):
+                self.enroll()
+            self.selection[field] = old
+
+    def test_activation_guard_rejects_reuse_and_late_readback(self):
+        import aks_guard
+        first = dict(state="Succeeded", sandbox="s", vm_id="v", resource_id="r", region="eastus",
+                     stop_epoch=1050, private_ip="private", pod_uid="id", observed_at="1970-01-01T00:16:40Z")
+        second = dict(first, observed_at="1970-01-01T00:16:41Z")
+        aks_guard.check(first, second, 1001)
+        for changed, now in ((first, 1001), (second, 1000), (second, 1050),
+                             (dict(second, sandbox="new"), 1001), (dict(second, stop_epoch=1100), 1001)):
+            with self.assertRaises(ValueError):
+                aks_guard.check(first, changed, now)
+
+    def test_three_incarnations_and_all_foreign_packs(self):
+        cases = []
+        for i, name in enumerate(("proof-a", "proof-b", "proof-a")):
+            uid = self.selection["uid"][:-1] + str(i)
+            cid, sid = str(i+1)*64, str(i+4)*64
+            selection = dict(self.selection, name=name, uid=uid, sandbox_id=sid)
+            meta = dict(self.pod["metadata"], name=name, uid=uid)
+            pod = dict(self.pod, metadata=meta)
+            sandbox = {"status": {"id": sid, "metadata": meta}}
+            vm = dict(self.vm, vm_id=self.vm["vm_id"][:-1] + str(i))
+            caa = dict(self.caa, **vm, sandbox_id=sid)
+            arm = dict(self.arm, vm=vm)
+            binding = enroll(self.db, "job-" + str(i), selection, pod, sandbox, caa, arm, cid, "10.0.0.5", 1000)
+            task = dict(id=cid, metadata=dict(name="app", attempt=0), imageRef=selection["image"],
+                        labels={"io.kubernetes.pod.uid": uid}, image={"image": selection["image"]})
+            pack = dict(signed_intent=dict(statement=dict(attempt_id=binding["attempt_id"],
+                        selected_manifest_sha256=selection["manifest_sha256"])),
+                        execution=dict(record=dict(task=dict(container_id=cid), event_id=str(i)*64)))
+            verdict = dict(attempt_id=binding["attempt_id"], claim="exec_committed",
+                           status="verified_exec", event_id=str(i)*64)
+            cases.append(([binding, selection, pod, sandbox, {"status": task},
+                           {"containers": [dict(task, podSandboxId=sid)]}, arm], pack, verdict))
+        for own, pack, verdict in cases:
+            check(*own, pack, verdict, 1000)
+            for other, foreign, other_verdict in cases:
+                if own is not other:
+                    with self.assertRaises(ValueError):
+                        check(*own, foreign, other_verdict, 1000)

@@ -54,7 +54,7 @@ class Outbox:
                 raise Conflict("different submission already queued for this attempt")
         return attempt
 
-    def flush(self, socket_path, public):
+    def flush(self, socket_path, public, *, before_submit=None):
         with closing(self.connect()) as db:
             pending = db.execute("SELECT attempt FROM deliveries WHERE ack IS NULL ORDER BY rowid").fetchall()
             for (attempt,) in pending:
@@ -63,6 +63,8 @@ class Outbox:
                 if row is None:
                     continue
                 try:
+                    if before_submit is not None:
+                        before_submit(attempt, row[0])
                     ack = submit(*row, socket_path, public)
                 except (OSError, http.client.HTTPException, InvalidSignature, ValueError, KeyError, TypeError, AttributeError, RecursionError) as err:
                     reason = err.reason if isinstance(err, SubmissionError) else type(err).__name__

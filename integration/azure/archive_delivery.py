@@ -33,6 +33,7 @@ def deliver_archive(config, directory, trust, registered, control):
     (bundle / "pack.json").write_bytes((directory / "pack.json").read_bytes())
     (bundle / "trust.json").write_bytes(trust)
     (bundle / "challenge.json").write_bytes(challenge)
+    Path(config["outbox"]).mkdir(mode=0o700, exist_ok=True)
     queue = Outbox(Path(config["outbox"]))
     queue.enqueue(bundle)
     # A separate sender may keep retrying the durable outbox after the controller exits.

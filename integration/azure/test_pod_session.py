@@ -1,6 +1,9 @@
 """Exercise reconciliation across real client and transport-owner process deaths."""
 from contextlib import closing
 import multiprocessing
+import os
+import socket
+from unittest.mock import patch
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -36,8 +39,21 @@ class PodSessionTests(unittest.TestCase):
         self.ctx = multiprocessing.get_context("fork")
         self.queue = self.ctx.Queue()
         self.addCleanup(self.queue.close)
-        self.client = self.start(observe, self.config, self.out, self.queue)
-        self.worker = self.start(transport, self.config, self.out)
+        # systemd starts the session worker first and waits for Type=notify.
+        endpoint = str(root / "notify")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
+            listener.settimeout(5)
+            listener.bind(endpoint)
+            with patch.dict(os.environ, NOTIFY_SOCKET=endpoint):
+                self.worker = self.start(transport, self.config, self.out)
+                self.assertEqual(listener.recv(128), b"READY=1")
+                with self.assertRaises(BlockingIOError):
+                    serve(self.config, self.out, lambda *_: self.fail("second worker"))
+                self.client = self.start(observe, self.config, self.out, self.queue)
+                self.assertEqual(listener.recv(128), b"READY=1")
+                with closing(sqlite3.connect(self.db)) as db:
+                    self.assertIn(db.execute("SELECT state FROM session").fetchone()[0],
+                                  ("requested", "running"))
         deadline = time.monotonic() + 5
         while not (self.out / "starts").exists():
             self.assertLess(time.monotonic(), deadline)

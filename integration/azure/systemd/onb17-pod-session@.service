@@ -1,7 +1,8 @@
 [Unit]
 Description=Azure SNP Pod session for %i
 Wants=network-online.target
-After=network-online.target
+Wants=onb17-outbox@%i.service
+After=network-online.target onb17-outbox@%i.service
 
 [Service]
 Type=exec
@@ -16,6 +17,7 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=yes
+ExecStartPre=/usr/bin/systemctl is-active --quiet onb17-outbox@%i.service
 ExecStart=/usr/bin/python3 -B /opt/onb17/integration/azure/pod_session.py /etc/onb17/controller/%i.json /var/lib/onb17-controller/%i
 Restart=on-abnormal
 RestartSec=4

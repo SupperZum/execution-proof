@@ -7,6 +7,7 @@ from importlib import import_module
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import time
 
@@ -32,11 +33,16 @@ def check_selection(config):
     scope = job["selection"]
     pod = run("kubectl", "--kubeconfig", job["kubeconfig"], "-n", scope["namespace"],
               "get", "pod", scope["name"], "-o", "json")
-    meta = pod["metadata"]
-    require(not meta.get("deletionTimestamp") and all(meta[k] == scope[k] for k in ("uid", "namespace", "name"))
-            and len([c for c in pod["spec"]["containers"] if c["name"] == scope["container_name"]
-                     and c["image"].endswith("@sha256:" + scope["manifest_sha256"])]) == 1,
-            "Pod no longer matches the enrolled selection")
+    from pod_binding import selected_pod, compare, audit
+    audit("controller.selection", job=job["job_id"], uid=scope["uid"])
+    compare("kubernetes.spec", selected_pod(scope, pod), {"nodeName":job["node_name"]})
+
+
+def ready():
+    endpoint = os.environ.get("NOTIFY_SOCKET")
+    if endpoint:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notification:
+            notification.sendto(b"READY=1", endpoint.replace("@", "\0", 1))
 
 
 def reconcile(config, out, verify=check_selection):
@@ -45,9 +51,13 @@ def reconcile(config, out, verify=check_selection):
     with closing(connect(config["pod"]["session_database"])) as db:
         with db:
             db.execute("INSERT OR IGNORE INTO session VALUES(1,?,'requested',NULL)", (job,))
+        announced = False
         while True:
             owner, state, result = db.execute("SELECT job,state,result FROM session WHERE id=1").fetchone()
             require(owner == job, "session belongs to another job or Pod incarnation")
+            if not announced and state in ("requested","running","complete"):
+                ready()
+                announced = True
             if state == "complete":
                 verify(config)
                 return json.loads(result)
@@ -61,6 +71,7 @@ def serve(config, out, execute):
     # One local worker holds the lock for the lifetime of the authenticated transport.
     with path.with_name(path.name + ".lock").open("a") as lock, closing(connect(path)) as db:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        ready()
         while True:
             row = db.execute("SELECT job,state FROM session WHERE id=1").fetchone()
             if row:

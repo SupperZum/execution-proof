@@ -115,3 +115,118 @@ class LateEnrollmentTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+
+    def test_clock_boundary_and_freshness(self):
+        import pod_issuer as module
+        clock = module.time.time
+        clock.return_value = 1000.999
+        def arm(*args, **kw):
+            clock.return_value = 1001
+            return dict(self.f.arm, readback_unix=1001)
+        module.readback.side_effect = arm
+        with patch.object(self.issuer, "sign", return_value={}) as sign:
+            self.issuer.enroll(self.binding)
+            sign.assert_called_once()
+
+    def test_limits_and_window_closed_by_io(self):
+        import pod_issuer as module
+        for stamp, finish in [(879, 1000), (1001, 1000), (1000, 1050), (880, 1000)]:
+            module.time.time.return_value = 1000
+            def arm(*args, **kw):
+                module.time.time.return_value = finish
+                return dict(self.f.arm, readback_unix=stamp)
+            module.readback.side_effect = arm
+            with patch.object(self.issuer, "sign", return_value={}) as signer:
+                if stamp == 880:
+                    self.issuer.enroll(self.binding)
+                    signer.assert_called_once()
+                else:
+                    with self.assertRaises(ValueError):
+                        self.issuer.enroll(self.binding)
+                    signer.assert_not_called()
+                    self.assertFalse(self.journal.slots)
+
+    def test_reservation_io_cannot_extend_window(self):
+        import pod_issuer as module
+        request = self.journal.request
+        def reserve(slot, data=None):
+            if slot == "selected-binding":
+                module.time.time.return_value = 1050
+            return request(slot, data)
+        self.journal.request = reserve
+        with patch.object(self.issuer, "sign", return_value={}) as signer, self.assertRaises(ValueError):
+            self.issuer.enroll(self.binding)
+        signer.assert_not_called()
+
+    def test_racing_replicas_reserve_one_binding(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from pod_binding import enroll
+        from threading import Barrier
+        import pod_issuer as module
+        rendezvous = Barrier(2)
+        def arm(*args, **kw):
+            rendezvous.wait(timeout=5)
+            return self.f.arm
+        module.readback.side_effect = arm
+        f = self.f
+        other = enroll(self.root / "other", "job-1", f.selection, f.pod, f.sandbox, f.caa,
+                       f.arm, "another", "10.0.0.5", 1000)
+        with patch.object(Issuer, "sign", return_value={}) as sign, ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(Issuer(self.cfg, self.journal).enroll, b) for b in (self.binding, other)]
+            self.assertEqual(sum(x.exception() is None for x in futures), 1)
+            sign.assert_called_once()
+
+    def test_no_confirmation_until_independent_cri_and_restart(self):
+        from copy import deepcopy
+        import pod_issuer as module
+        f = self.f
+        cid = self.binding["caa"]["container_id"]
+        with patch.object(self.issuer, "sign", return_value={}):
+            row = self.issuer.enroll(self.binding)
+        with self.assertRaises(KeyError):
+            self.issuer.confirmed({})
+        self.assertNotIn("confirmed-binding", self.journal.slots)
+        task = dict(id=cid, metadata={"name": "app", "attempt": 0}, state="CONTAINER_RUNNING",
+                    labels={"io.kubernetes.pod.uid": f.selection["uid"]},
+                    image={"image": f.selection["image"]}, imageRef=f.selection["image"])
+        pod = dict(f.pod, status={"phase": "Running", "containerStatuses": [
+            dict(name="app", restartCount=0, state={"running": {}}, containerID="containerd://" + cid)]})
+        obs = {"caa": f.caa, "sandbox": f.sandbox, "container": {"status": task},
+               "listed": {"containers": [dict(task, podSandboxId="sandbox-a")]}}
+        for path in [("container", "status", "metadata", "name"), ("container", "status", "metadata", "attempt"),
+                     ("listed", "containers", 0, "image", "image"), ("listed", "containers", 0, "id"),
+                     ("container", "status", "labels", "io.kubernetes.pod.uid"), ("caa", "vm_id")]:
+            changed = deepcopy(obs)
+            target = changed
+            for part in path[:-1]:
+                target = target[part]
+            target[path[-1]] = "foreign"
+            module.observe.return_value = pod, changed
+            with self.assertRaises(ValueError):
+                self.issuer.confirmed({})
+        module.observe.return_value = pod, dict(obs, listed={"containers": obs["listed"]["containers"] * 2})
+        with self.assertRaises(ValueError):
+            self.issuer.confirmed({})
+        module.observe.return_value = pod, obs
+        status = pod["status"]["containerStatuses"][0]
+        status["restartCount"] = 1
+        with self.assertRaises(ValueError):
+            self.issuer.confirmed({})
+        status["restartCount"] = 0
+        pod["spec"]["containers"][0]["env"] = [{"name": "PRIVATE_FIELD"}]
+        self.assertEqual(self.issuer.confirmed({}), row)
+        saved = self.journal.slots["confirmed-binding"]
+        self.assertNotIn(b"PRIVATE_FIELD", saved)
+        self.assertEqual(json.loads(saved)["readback"]["observed_at_unix"], 1000)
+        module.observe.side_effect = AssertionError("unexpected read after retirement")
+        self.assertEqual(Issuer(self.cfg, self.journal).confirmed({}), row)
+
+    def test_node_arm_journal_and_signer_errors_have_distinct_phases(self):
+        import pod_issuer as module
+        for phase, obj, name in (("node", module, "observe"), ("arm", module, "readback"),
+                                 ("journal", self.journal, "request"), ("signer", self.issuer, "sign")):
+            trace = {}
+            with patch.object(obj, name, side_effect=OSError("sensitive")), self.assertRaises(OSError):
+                self.issuer.enroll(self.binding, trace)
+            self.assertEqual(trace["phase"], phase)
+            self.assertNotIn("sensitive", str(trace))
