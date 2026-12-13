@@ -92,8 +92,13 @@ impl RolePolicy {
             (Some(encrypted), true)
                 if encrypted.release.validate().is_ok()
                     && encrypted.release.manifest_sha256 == policy.manifest_sha256
-                    && encrypted.release.kbs_proof_public_key
-                        == role.config().roots.kbs_proof_public_key
+                    && valid_release_key(
+                        policy.azure_pod_network,
+                        encrypted.release.kbs_proof_public_key,
+                        role.config().roots.kbs_proof_public_key,
+                        role.config().roots.authority_public_key,
+                        policy.tenant_public_key,
+                    )
                     && encrypted.release.resource_path == role.config().resource_path
                     && (1..=crate::gcp_startup::MAX_IMAGE_BYTES)
                         .contains(&encrypted.backing_bytes) => {}
@@ -541,6 +546,33 @@ pub(crate) fn measured_admission(
         issuer: config.authority.clone(),
         admission_policy_sha384: policy.admission_policy_sha384.clone(),
     })
+}
+
+// Only the Azure Pod profile has a separate measured delivery key.
+// The legacy root authenticates the launch aggregate in every profile.
+fn valid_release_key(
+    azure_pod: Option<bool>,
+    delivery: [u8; 32],
+    aggregate: [u8; 32],
+    authority: [u8; 32],
+    tenant: [u8; 32],
+) -> bool {
+    if azure_pod != Some(true) {
+        return delivery == aggregate;
+    }
+    ![[0; 32], aggregate, authority, tenant].contains(&delivery)
+        && ![[0; 32], authority, tenant].contains(&aggregate)
+}
+
+#[test]
+fn azure_snp_startup_key_domains() {
+    let valid = |pod, key| valid_release_key(pod, [key; 32], [1; 32], [2; 32], [3; 32]);
+    assert!(valid(None, 1));
+    assert!(!valid(None, 4));
+    assert!(valid(Some(true), 4));
+    for key in 0..=3 {
+        assert!(!valid(Some(true), key));
+    }
 }
 
 #[cfg(test)]

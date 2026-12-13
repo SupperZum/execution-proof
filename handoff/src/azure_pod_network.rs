@@ -90,6 +90,25 @@ mod tests {
             },
         };
         assert!(PodEnrollment::verify(wire, &intent, &vm, "cid").is_some());
+        let paired = wire.replace(
+            r#""manifest_sha256":"manifest""#,
+            r#""image":"acr/app@sha256:manifest","internal_image":"registry/app@sha256:manifest","manifest_sha256":"manifest""#,
+        );
+        let mut hash = Context::new(&SHA256);
+        hash.update(b"qlad.azure-snp.pod-attempt.v1\0");
+        hash.update(paired.as_bytes());
+        let mut selected = intent.clone();
+        selected.attempt_id = String::from("az-");
+        for byte in &hash.finish().as_ref()[..16] {
+            write!(selected.attempt_id, "{byte:02x}").unwrap();
+        }
+        assert!(PodEnrollment::verify(&paired, &selected, &vm, "cid").is_some());
+        for name in ["acr", "registry"] {
+            assert!(
+                PodEnrollment::verify(&paired.replace(name, "other"), &selected, &vm, "cid")
+                    .is_none()
+            );
+        }
         assert!(PodEnrollment::verify(wire, &intent, &vm, "other").is_none());
         for field in ["pod-uid", "sid", "manifest", "aaaaaaaa", "job"] {
             assert!(
