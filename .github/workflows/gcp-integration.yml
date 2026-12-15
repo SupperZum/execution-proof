@@ -70,7 +70,7 @@ jobs:
         if: matrix.component == 'guest-preparation' || matrix.component == 'kata-startup'
         with:
           repository: qlad-secure/guest-components
-          ref: 3c7037ddd2a4c2423dc1f4cf89cff03f0b8ba06f
+          ref: d9b4a0312eedee3a45153d9f536cb1daafdfc6c2
           path: guest-components-prepared-dev
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
