@@ -32,7 +32,10 @@ type request struct {
 				Name    string
 				Attempt uint32
 			}
-			Image  struct{ Image string }
+			Image struct {
+				Image              string
+				UserSpecifiedImage string `json:"user_specified_image"`
+			}
 			Labels map[string]string
 		}
 	}
@@ -84,8 +87,12 @@ func project(reply *api.ListContainersResponse, uid, sid string) (map[string]any
 			(row.Image != cfg.Image.Image && row.Image != r.Metadata.ImageRef) {
 			return nil, errors.New("containerd request conflict")
 		}
+		spec := map[string]string{"image": cfg.Image.Image}
+		if cfg.Image.UserSpecifiedImage != "" {
+			spec["userSpecifiedImage"] = cfg.Image.UserSpecifiedImage
+		}
 		result = map[string]any{"id": row.ID, "podSandboxId": sid, "metadata": map[string]any{"name": cfg.Metadata.Name, "attempt": cfg.Metadata.Attempt},
-			"labels": map[string]string{podUID: uid}, "image": map[string]string{"image": cfg.Image.Image}, "imageRef": r.Metadata.ImageRef, "oci_sha256": observation(row.Spec.GetValue())}
+			"labels": map[string]string{podUID: uid}, "image": spec, "imageRef": r.Metadata.ImageRef, "oci_sha256": observation(row.Spec.GetValue())}
 	}
 	if result == nil {
 		return nil, errors.New("containerd request absent")

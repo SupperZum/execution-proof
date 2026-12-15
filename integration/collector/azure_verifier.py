@@ -68,10 +68,13 @@ class AzureVerifier:
         configured["hardware"]["vm"] = vm
         config = {"trust": configured, "worker_path": "/" + WORKER,
                   "worker_sha384": self.worker_hash, "capacity": 1, "ttl_seconds": 60}
+        return self._appraise(encode(config), encode(intent), encode(expected), pack)
+
+    def _appraise(self, config, intent, expected, pack):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            for name, raw in (("config", encode(config)), ("intent", encode(intent)),
-                              ("expected", encode(expected)), ("pack", pack)):
+            for name, raw in (("config", config), ("intent", intent),
+                              ("expected", expected), ("pack", pack)):
                 (directory / name).write_bytes(raw)
             result = subprocess.run([
                 "bwrap", "--die-with-parent", "--unshare-net", "--ro-bind", str(self.runtime), "/",

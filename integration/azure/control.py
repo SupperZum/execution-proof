@@ -81,9 +81,13 @@ class Serial:
         del self.buf[:size]
         return value
 
-    def receive(self, phase, timeout=75):
+    def receive(self, phase, timeout=75, *, until=None):
+        if until is not None:
+            timeout = min(timeout, max(0, until - time.monotonic()))
         self.through(b"ONB2", timeout=timeout)
         deadline = time.monotonic() + timeout
+        if until is not None:
+            deadline = min(deadline, until)
         compressed, plain = struct.unpack("!II", self.fetch(8, deadline))
         require(0 < compressed <= MAX_PUBLIC + 65536 and 0 < plain <= MAX_PUBLIC, "public frame bounds")
         dec = zlib.decompressobj()
@@ -100,6 +104,19 @@ class Serial:
         require(0 < len(encoded) < 4 << 20, "control frame bound")
         self.process.stdin.write(struct.pack("!I", len(encoded)) + encoded)
         self.process.stdin.flush()
+
+    def confirm_archive(self, receipt, deadline):
+        """Repeat only an identical receipt on the original, still silent AKS channel."""
+        request = {"archive_receipt": receipt}
+        require(time.monotonic() < deadline, "archive deadline")
+        self.send(request)
+        # The guest accepts the same verified pack repeatedly before Stop. Never
+        # reopen a transport or discard even a partial reply. EOF is readable.
+        remaining = max(0, deadline - time.monotonic())
+        if not self.buf and remaining > 3 and not select.select([self.process.stdout], [], [], 3)[0]:
+            require(time.monotonic() < deadline, "archive deadline")
+            self.send(request)
+        return self.receive("archive-acknowledged", until=deadline)
 
 
 class RelayBridge:

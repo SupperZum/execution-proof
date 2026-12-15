@@ -40,20 +40,23 @@ def assemble(kit, roles, binary, destination, *, packager, base_oci, pins, colle
             # Enforce the activation gate also on direct starts and automatic restarts.
             for unit in ("onb17-pod-session@.service", "onb17-pod-controller@.service"):
                 key, = (path for path in updates if path.endswith("/" + unit))
-                if updates[key].count(b"ExecStart=") != 1 or updates[key].count(b"Type=exec\n") != 1:
+                source = (Path(__file__).resolve().parents[1] / "systemd" / unit).read_bytes()
+                if (updates[key] != source or source.count(b"ExecStart=") != 1
+                        or source.count(b"Type=notify\nTimeoutStartSec=45\n") != 1
+                        or source.count(b"aks_guard.py /etc/onb17/controller/%i.json /run/onb17-activation/%i.json\n") != 1):
                     raise ValueError("unexpected acceptance unit")
-                updates[key] = updates[key].replace(b"Type=exec\n", b"Type=notify\nTimeoutStartSec=45\n")
-                updates[key] = updates[key].replace(b"ExecStart=", (
-                    b"ExecStartPre=/usr/bin/python3 -B /opt/onb17/integration/azure/aks_guard.py "
-                    b"/etc/onb17/controller/%i.json /run/onb17-activation/%i.json\nExecStart="))
         raw = tools["repack"](old, updates)
         if role in ("controller", "verifier"):
             buffer = io.BytesIO(raw)
             with tarfile.open(fileobj=buffer, mode="a") as package:
                 files = (["azure/aks_guard.py","azure/aks-sender.sh","azure/check-fault.py"] if role=="controller"
-                         else ["azure/aks_reader.py","collector/verify_download.py"])
+                         else ["azure/aks_reader.py", "azure/aks_lifecycle.py", "azure/aks_audit.py",
+                               "azure/aks_release.py", "azure/aks_fault.py",
+                               "collector/verify_download.py"])
                 for name in files:
                     path = "opt/onb17/integration/" + name
+                    if path in package.getnames():
+                        raise ValueError("duplicate service member")
                     content = (Path(__file__).resolve().parents[2] / name).read_bytes()
                     info = tarfile.TarInfo(path)
                     info.size, info.mode = len(content), 0o755

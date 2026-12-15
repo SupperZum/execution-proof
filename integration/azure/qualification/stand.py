@@ -17,7 +17,7 @@ WRITERS = {"authority","pod-issuer","collector"}
 ROLES = WRITERS | {"controller","verifier"}
 JOBS = {"accept-" + key: ("proof-b" if key=="b" else "proof-a",
         {"denial":"kbs-denial","eperm":"post-pull-eperm"}.get(key,"stock"))
-        for key in ("a","b","aprime","denial","eperm","ack","ack-foreign","ack-stop","autonomy")}
+        for key in ("a","a-retry","b","aprime","denial","eperm","ack","ack-foreign","ack-stop","autonomy")}
 
 
 def read(path):
@@ -48,6 +48,9 @@ def check(stand, now):
     containers = deployment["containers"]
     require(set(containers)==WRITERS and len(set(containers.values()))==3 and all(
         re.fullmatch("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]",v) for v in containers.values()),"journal isolation")
+    if "accept-a-retry" in stand["jobs"]:
+        require(stand["jobs"] == ["accept-a","accept-a-retry"] and set(policy["profiles"]) == {"stock"},
+                "retry requires a dedicated stock deployment")
     require(set(stand["jobs"]) <= set(JOBS) and stand["jobs"] and
             ("accept-eperm" not in stand["jobs"] or "fault" in policy["profiles"]), "job authorization")
     require(set(deployment["packages"])==ROLES and all(re.fullmatch(r"[0-9a-f]{96}",value)
@@ -120,18 +123,25 @@ def publish(run, guest, profile, reference, now):
             require(read(dest)==approved,"stale published reference")
 
 
-def verify_tls(pki, pins):
+def verify_tls(pki, pins, required=None):
     ca = x509.load_pem_x509_certificate((pki/"ca.crt").read_bytes())
     require(ca.fingerprint(hashes.SHA256()).hex()==pins["ca_der_sha256"],"role CA")
     fingerprints = set()
+    if required is not None:
+        require(required <= set(pins["roles"]), "missing local TLS role")
+        require(len({v["der_sha256"] for v in pins["roles"].values()}) == len(pins["roles"]),
+                "duplicate TLS principal")
     for name, pin in pins["roles"].items():
+        if required is not None and name not in required:
+            continue
         path = pki/(name+".crt")
         leaf = x509.load_pem_x509_certificate(path.read_bytes())
         fp = leaf.fingerprint(hashes.SHA256()).hex()
         require(fp==pin["der_sha256"] and fp not in fingerprints,"TLS role substitution")
         fingerprints.add(fp)
         key = serialization.load_pem_private_key((pki/(name+".key")).read_bytes(),None)
-        require(key.public_key().public_numbers()==leaf.public_key().public_numbers(),"TLS private key")
+        fmt = (serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        require(key.public_key().public_bytes(*fmt)==leaf.public_key().public_bytes(*fmt),"TLS private key")
         subprocess.run(["openssl","verify","-CAfile",pki/"ca.crt","-purpose",
                         "sslserver" if pin["eku"]=="serverAuth" else "sslclient",
                         "-verify_hostname",pin["dns"],path],check=True,stdout=subprocess.DEVNULL)
@@ -158,11 +168,20 @@ def verify_render(args, cfg, keys):
             and sha384((args.inputs/"signer-ca.pem").read_bytes()).hexdigest()==policy["signer_ca"],
             "renderer differs from approved stand")
     if not args.collector_preflight:
-        require(job in stand["jobs"] and JOBS[job]==(selection["name"],cfg["scenario"]) and cfg["node_identity"]==dep["node"] and cfg["worker_sha384"]==policy["worker"]
+        if getattr(args, "role", None):
+            require(stand["jobs"] == ["accept-autonomy"] and cfg["scenario"] == "stock"
+                    and "autonomous" in stand and re.fullmatch("aks-[a-f0-9]{28}",job), "foreign reservation")
+        else:
+            require(job in stand["jobs"] and JOBS[job]==(selection["name"],cfg["scenario"]), "foreign job")
+        require(cfg["node_identity"]==dep["node"] and cfg["worker_sha384"]==policy["worker"]
                 and selection["config_sha256"]==policy["config_sha256"]
                 and selection["image"]==dep["loginServer"]+"/"+policy["images"]["encrypted-app"]
                 and preparation["signature_artifact_sha256"]==policy["cosign"], "foreign attempt")
-    verify_tls(args.pki,policy["tls"])
+    if getattr(args, "role", None):
+        from aks_config import ROLE_CERTS
+        verify_tls(args.pki, policy["tls"], ROLE_CERTS[args.role])
+    else:
+        verify_tls(args.pki,policy["tls"])
 
 
 if __name__ == "__main__":

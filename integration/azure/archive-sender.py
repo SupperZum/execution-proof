@@ -5,11 +5,10 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import time
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from archive_delivery import Endpoint, Outbox
+from archive_delivery import Endpoint, Outbox, check_committed, collector_key, origin, published_manifest, recover
 from deliver import SubmissionError
 
 
@@ -23,19 +22,47 @@ def flush(queue, verifier, collector, public):
     return queue.flush(collector, public, before_submit=register)
 
 
+def drained(cfg):
+    folder = Path(cfg["outbox"])
+    path = folder / "outbox.sqlite"
+    manifest = published_manifest(cfg) if "publication" in cfg else None
+    if manifest is None and any(folder.glob(".publishing-*")):
+        return False
+    if manifest is None and "origin" in cfg:
+        root = origin(cfg)
+        if any((root/name).exists() or (root/name).is_symlink() for name in ("archive-ready.json","pack.json")):
+            return False
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        if "publication" not in cfg:
+            return not db.execute("SELECT 1 FROM deliveries WHERE ack IS NULL").fetchone()
+        rows = db.execute("SELECT attempt,pack_hash,trust_hash,challenge_hash,ack,"
+                          "pack IS NULL AND trust IS NULL AND challenge IS NULL "
+                          "FROM deliveries LIMIT 2").fetchall()
+    if manifest is None:
+        return not rows and published_manifest(cfg) is None
+    expected = (manifest["attempt_id"], *(manifest["sha384"][k] for k in ("pack", "trust", "challenge")))
+    if len(rows) != 1 or rows[0][:4] != expected or rows[0][4] is None or not rows[0][5]:
+        return False
+    check_committed(cfg, manifest, rows[0][4])
+    return True
+
+
 def ready(cfg, controller, job):
     if (cfg["job"] != job or controller["pod"]["job_id"] != job
-            or any(cfg[key] != controller["archive"][key] for key in ("outbox", "public_key"))
+            or cfg.get("origin") != controller["archive"].get("origin")
+            or any(cfg[key] != controller["archive"][key] for key in ("outbox", "public_key", "publication"))
+            or cfg["publication"]["job"] != job
+            or cfg["publication"]["uid"] != controller["pod"]["selection"]["uid"]
+            or cfg["publication"]["manifest_sha256"] != controller["pod"]["selection"]["manifest_sha256"]
             or Path(cfg["outbox"]).name != job + ".outbox"):
         raise ValueError("sender job or queue differs")
     Path(cfg["outbox"]).mkdir(mode=0o700, exist_ok=True)
     queue = Outbox(Path(cfg["outbox"]))
-    public = serialization.load_pem_public_key(Path(cfg["public_key"]).read_bytes())
-    if not isinstance(public, Ed25519PublicKey):
-        raise ValueError("invalid collector public key")
+    public = collector_key(cfg)
     verifier, collector = (Endpoint(Path(cfg[k])) for k in ("verifier_tls", "sender_tls"))
     if (verifier.host, verifier.port) == (collector.host, collector.port):
         raise ValueError("archive route collision")
+    recover(cfg, queue)
     for endpoint, method, path, status in (
             (verifier, "HEAD", "/v1/ready", 204),
             (collector, "GET", "/v1/attempts/az-preflight/verdict", 404)):
@@ -57,21 +84,21 @@ if __name__ == "__main__":
     if "job" in cfg and (cfg["job"] != args.config.stem or Path(cfg["outbox"]).name != cfg["job"] + ".outbox"):
         raise ValueError("sender job or queue differs")
     if args.drained:
-        import sqlite3
-        path = Path(cfg["outbox"]) / "outbox.sqlite"
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-            raise SystemExit(bool(db.execute("SELECT 1 FROM deliveries WHERE ack IS NULL").fetchone()))
+        raise SystemExit(0 if drained(cfg) else 1)
     if "job" in cfg:
         controller = args.config.parent.parent / "controller" / args.config.name
         inputs = ready(cfg, json.loads(controller.read_bytes()), args.config.stem)
     else:
         inputs = (Outbox(Path(cfg["outbox"])), Endpoint(Path(cfg["verifier_tls"])),
                   Endpoint(Path(cfg["sender_tls"])),
-                  serialization.load_pem_public_key(Path(cfg["public_key"]).read_bytes()))
+                  collector_key(cfg))
     if "NOTIFY_SOCKET" in os.environ:
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
             notify.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"].replace("@", "\0", 1))
+    recovered = "publication" not in cfg
     while True:
+        if not recovered:
+            recovered = recover(cfg, inputs[0]) is not None
         pending = flush(*inputs)
         if args.once:
             raise SystemExit(1 if pending else 0)

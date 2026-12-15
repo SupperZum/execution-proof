@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 import hashlib
+from ipaddress import IPv4Address, IPv4Network
 from http.server import BaseHTTPRequestHandler
 import json
 import logging
@@ -63,6 +64,81 @@ def read_file(path, limit):
         if len(raw) != meta.st_size:
             raise ValueError("node evidence changed during read")
         return raw
+
+
+def readiness(endpoint, uid, nonce):
+    """Use a separate read-only TLS identity that cannot obtain workload data."""
+    uuid_text(uid)
+    if not ID.fullmatch(nonce):
+        raise ValueError("invalid readiness nonce")
+    client = Endpoint(Path(endpoint))
+    client.context.minimum_version = ssl.TLSVersion.TLSv1_3
+    with closing(client.connection()) as conn:
+        conn.timeout = 8
+        conn.request("GET", "/v1/readiness/"+uid, headers={"X-Readiness-Nonce":nonce})
+        response = conn.getresponse()
+        data = response.read((16 << 10)+1)
+        if response.status != 200 or len(data) > 16 << 10:
+            raise ValueError("node readiness unavailable")
+        reply = json.loads(data)
+        if reply["pod_uid"] != uid or reply["nonce"] != nonce:
+            raise ValueError("wrong node readiness response")
+        return reply
+
+
+def ready_projection(cfg, uid, nonce):
+    uuid_text(uid)
+    if not ID.fullmatch(nonce):
+        raise ValueError("invalid readiness nonce")
+    doc = json.loads(read_file(Path(cfg["caa_dir"])/".aks-readiness.json", 12 << 10))
+    node = cfg["node"]
+    if (set(doc) != {"boot_id","uid","node","active","started_utc","checked_utc","identity","results"}
+            or doc["boot_id"] != node["bootID"] or doc["node"] != node["name"]
+            or node["bootID"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            or set(doc["identity"]) != {"appid","oid","tid","aud"}
+            or set(doc["results"]) != {"outside","stock"}
+            or any(set(row) - {"http","request_id","requested_id","returned_id","provisioned",
+                               "replication","region_state","code"} for row in doc["results"].values())):
+        raise ValueError("unexpected readiness record")
+    uuid_text(doc["uid"])
+    return dict(pod_uid=uid, nonce=nonce, node=node, probe=doc)
+
+
+def project(task):
+    return {**({"imageId": task["imageId"]} if "imageId" in task else {}),
+            "id": task["id"], "imageRef": task["imageRef"],
+            "image": {k: task["image"][k] for k in ("image", "userSpecifiedImage") if k in task["image"]},
+            "metadata": {key: task["metadata"][key] for key in ("name", "attempt")},
+            "labels": {"io.kubernetes.pod.uid": task["labels"]["io.kubernetes.pod.uid"]}}
+
+
+
+def probe_self(cfg, uid, run):
+    """Read only this DaemonSet container, before any workload is admitted."""
+    uuid_text(uid)
+    rows = run("ps", "--label", "io.kubernetes.pod.uid=" + uid, "-o", "json")["containers"]
+    if len(rows) != 1 or not ID.fullmatch(rows[0]["id"]):
+        raise EvidenceError("ambiguous")
+    cid = rows[0]["id"]
+    status = run("inspect", "--quiet", "-o", "json", cid)["status"]
+    if status["state"] != "CONTAINER_RUNNING":
+        raise EvidenceError("absent")
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    if boot != cfg["node"]["bootID"]:
+        raise EvidenceError("boot_changed")
+    result = {"uid":uid, "cid":cid, "boot":boot}
+    for source, task in (("list", rows[0]), ("status", status)):
+        row = project(task)
+        if (row["id"] != cid or row["labels"]["io.kubernetes.pod.uid"] != uid
+                or row["metadata"] != {"name":"evidence", "attempt":0}):
+            raise EvidenceError("identity_mismatch")
+        # Only fingerprints cross the logging boundary. Do not record the
+        # contents of an unrecognized CRI field, even on a failed check.
+        fields = {**row["image"], "imageRef":row["imageRef"], "imageId":row["imageId"]}
+        if not all(isinstance(v, str) for v in fields.values()):
+            raise EvidenceError("invalid")
+        result[source] = {k:hashlib.sha256(v.encode()).hexdigest() for k,v in fields.items()}
+    return result
 
 
 def collect(cfg, uid, cid, run, *, public_only=False, trace=None):
@@ -132,13 +208,6 @@ def collect(cfg, uid, cid, run, *, public_only=False, trace=None):
             result["pending"] = json.loads(raw)
     if len(records) > 1:
         raise EvidenceError("ambiguous")
-
-    def project(task):
-        return {**({"imageId": task["imageId"]} if "imageId" in task else {}),
-                "id": task["id"], "imageRef": task["imageRef"],
-                "image": {"image": task["image"]["image"]},
-                "metadata": {key: task["metadata"][key] for key in ("name", "attempt")},
-                "labels": {"io.kubernetes.pod.uid": task["labels"]["io.kubernetes.pod.uid"]}}
 
     if cid is None:
         result["listed"] = {"containers": [dict(project(r), podSandboxId=r["podSandboxId"]) for r in records]}
@@ -219,6 +288,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         peer = hashlib.sha256(self.connection.getpeercert(binary_form=True)).hexdigest()
+        if self.path.startswith("/v1/readiness/"):
+            cfg = self.server.cfg
+            if peer != cfg.get("readiness_reader_sha256") or peer in (
+                    cfg["client_sha256"],cfg.get("enrollment_reader_sha256")):
+                return self.send_error(403)
+            try:
+                nonce, = self.headers.get_all("X-Readiness-Nonce",[])
+                reply = ready_projection(cfg, self.path.removeprefix("/v1/readiness/"),nonce)
+                wire = json.dumps(reply,separators=(",",":")).encode()
+            except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+                return self.send_error(503)
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(wire)))
+            self.end_headers()
+            self.wfile.write(wire)
+            return
         public_only = peer != self.server.cfg["client_sha256"]
         if public_only and peer != self.server.cfg.get("enrollment_reader_sha256"):
             return self.send_error(403)
@@ -279,6 +365,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(wire)
 
 
+def listener(cfg):
+    if not cfg.get("bind_pod_ip"):
+        return cfg["host"]
+    address = IPv4Address(os.environ["ONB17_EVIDENCE_IP"])
+    scopes = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    if address == IPv4Address(cfg["host"]) or not any(address in IPv4Network(c) for c in scopes):
+        raise ValueError("expected the private Pod address outside the host namespace")
+    return str(address)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
@@ -289,7 +385,17 @@ def main():
     ctx.load_cert_chain(cfg["cert"], cfg["tls_key"])
     ctx.load_verify_locations(cfg["client_ca"])
     ctx.verify_mode = ssl.CERT_REQUIRED
-    with PrivateServer((cfg["host"], cfg["port"]), Handler) as server:
+    if "ONB17_PROBE_UID" in os.environ:
+        for trial in range(4):
+            try:
+                record = probe_self(cfg, os.environ["ONB17_PROBE_UID"], lambda *args:run_cri(cfg, *args))
+                LOG.info("node CRI self-check %s", json.dumps(record, separators=(",", ":")))
+                break
+            except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+                if trial == 3:
+                    raise SystemExit("node CRI self-check unavailable") from None
+                time.sleep(1)
+    with PrivateServer((listener(cfg), cfg["port"]), Handler) as server:
         server.context, server.cfg = ctx, cfg
         server.serve_forever()
 

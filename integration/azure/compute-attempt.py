@@ -100,6 +100,9 @@ def channel(config, out):
     with tempfile.TemporaryDirectory(prefix="onb17-attempt-", dir=config["socket_dir"]) as scratch:
         sockets = Path(scratch)
         with ExitStack() as scope:
+            if (config.get("pod") or {}).get("job_id", "").startswith("aks-"):
+                from aks_maa import relay
+                scope.enter_context(relay(config["pod"], policy, bridge))
             listener = scope.enter_context(socket.socket(socket.AF_UNIX))
             listener.bind(str(sockets / "boot.sock"))
             listener.listen(2)
@@ -132,9 +135,12 @@ def channel(config, out):
                 else:
                     save(out / "control-close.json", {"status": status, "reason": "other"})
                     raise RuntimeError("bootstrap bridge did not close cleanly")
-            wait_for_stopped_vm(observed["vm"]["resource_id"], client_id=azure.get("lifecycle_client_id", azure.get("client_id")))
+            # CAA deletes an AKS PodVM as soon as its Pod ends; only there does ARM 404 end the guest.
+            arm_state = wait_for_stopped_vm(
+                observed["vm"]["resource_id"], client_id=azure.get("lifecycle_client_id", azure.get("client_id")),
+                deletion_ends_guest=(config.get("pod") or {}).get("job_id", "").startswith("aks-"))
             save(out / "control-close.json", {"status": status, "reason": close_reason,
-                                              "arm_confirmed_guest_stopped": True})
+                                              "arm_confirmed_guest_stopped": True, "arm_state": arm_state})
 
 
 def wait_running(job, scope, cid, deadline):
@@ -191,7 +197,66 @@ def delivery_window(stage, job, intent, challenge, grant, statement=None):
     require(first < last and first - now <= 5 and now < last, stage + " outside signed window")
     if first > now:
         time.sleep(first - now)
-    require(first <= time.time() < last, stage + " expired before delivery")
+    sent = time.time()
+    require(first <= sent < last, stage + " expired before delivery")
+    # Leave a full second before the earliest signature or observer deadline.
+    return min(5, max(0, int(last - sent) - 1))
+
+
+def clock_receipt(sample, attempt_id, window):
+    require(isinstance(sample, dict), "missing guest clock")
+    first, checked = sample.get("first"), sample.get("checked")
+    require(all(type(value) is int and 0 <= value < 2**63 for value in (first, checked)),
+            "invalid guest clock")
+    start, end = window["not_before"], window["expires"]
+    status = ("invalid_time" if start >= end else "future" if checked < start
+              else "expired" if checked >= end else "valid")
+    return dict(attempt_id=attempt_id, first=first, checked=checked, not_before=start,
+                expires=end, status=status)
+
+
+def receive_preparation(serial, out, attempt_id, window, wait):
+    # A diagnostic is not proof of preparation. Only a key-release request can
+    # proceed to the independent authority, within the original receive budget.
+    phases = ("azure-snp-key-release", "azure-snp-rejected")
+    deadline = time.monotonic() + 45
+    if wait is not None:
+        phase, data = serial.receive(("azure-snp-challenge-clock", "azure-snp-rejected"), timeout=45)
+        if phase == "azure-snp-challenge-clock":
+            receipt = clock_receipt(data, attempt_id, window)
+            first, checked = receipt["first"], receipt["checked"]
+            start = receipt["not_before"]
+            require(receipt["status"] == "valid" and
+                    (first == checked or 0 < start - first <= wait <= 5),
+                    "guest clock outside challenge window")
+            save(out / "challenge-clock.json", receipt)
+            # Diagnostic only: guest clock against this controller when the
+            # sample arrived. Positive means the guest is behind (plus transit).
+            observed = int(time.time())
+            save(out / "guest-clock.json", dict(attempt_id=attempt_id, guest_checked=checked,
+                                                controller_unix=observed, guest_behind_s=observed - checked))
+            left = deadline - time.monotonic()
+            require(left > 0, "guest preparation deadline")
+            phase, data = serial.receive(phases, timeout=left)
+    else:
+        phase, data = serial.receive(phases, timeout=45)
+    if phase == "azure-snp-rejected":
+        stage = data.get("stage") if isinstance(data, dict) else None
+        require(isinstance(stage, str) and re.fullmatch(r"[a-z_]{1,64}", stage),
+                "invalid Azure guest rejection stage")
+        rejection = {"stage": stage}
+        if wait is not None and stage.startswith("capsule_challenge_") and "clock" in data:
+            try:
+                rejection["clock"] = clock_receipt(data["clock"], attempt_id, window)
+            except RuntimeError:
+                rejection["clock_invalid"] = True
+        try:
+            save(out / "guest-rejection.json", rejection)
+        except OSError as error:
+            pod_binding.audit("guest.rejection_write_failed", errno=error.errno, stage=stage)
+        raise RuntimeError("early Azure guest rejection: " + stage)
+    require(phase == "azure-snp-key-release" and time.monotonic() < deadline, "guest preparation deadline")
+    return data
 
 
 def run_attempt(config, out, serial, rpc_socket, guest_address):
@@ -287,8 +352,12 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
     if binding is not None:
         require(launch["container_id"] == binding["container_id"], "capsule has a different CAA container")
     # The guest checks the signed window against its own boot clock.
+    wait = None
     if network:
-        delivery_window("capsule", pod_job, intent, challenge, launch["expected_grant"])
+        budget = delivery_window("capsule", pod_job, intent, challenge, launch["expected_grant"])
+        if encrypted:
+            wait = budget
+            private["challenge_wait_seconds"] = wait
     else:
         time.sleep(3)
     serial.send(dict(capsule, **private))
@@ -296,13 +365,10 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
     mark("capsule_sent")
     challenge_id = challenge["statement"]["challenge_id"]
     if encrypted:
-        phase, preparation = serial.receive(("azure-snp-key-release", "azure-snp-rejected"), timeout=45)
-        if phase == "azure-snp-rejected":
-            stage = preparation.get("stage") if isinstance(preparation, dict) else None
-            require(isinstance(stage, str) and re.fullmatch(r"[a-z_]{1,64}", stage),
-                    "invalid Azure guest rejection stage")
-            save(out / "guest-rejection.json", {"stage": stage})
-            raise RuntimeError("early Azure guest rejection: " + stage)
+        preparation = receive_preparation(serial, out, attempt_id,
+                                          challenge["statement"].get("validity"), wait)
+        if network:
+            delivery_window("key_release", pod_job, intent, challenge, launch["expected_grant"])
         save(out / "preparation.json", preparation)
         permit = authority("authorize-key-release", *auth_state, challenge_id, out / "preparation.json")
         save(out / "key-release.json", permit)
@@ -367,6 +433,7 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
             delivery_window("receipt", pod_job, intent, challenge, launch["expected_grant"], receipt["statement"])
         else:
             time.sleep(4)
+        receipt_sent = int(time.time())
         serial.send({"signed_receipt": list(wire(receipt))})
         mark("receipt_sent")
         if creating is not None and creating.wait(timeout=25) != 0:
@@ -381,6 +448,11 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
                 start = subprocess.run(rpc("start"), stdout=log, stderr=log, timeout=45)
         phase, export = serial.receive(("azure-snp-export", "unproven"), timeout=45)
         if phase == "unproven":
+            # Diagnostic only: when the guest gave up relative to the receipt.
+            save(out / "guest-unproven.json", dict(
+                after="receipt", appraised_at=receipt["statement"]["appraised_at"],
+                receipt_sent_unix=receipt_sent, controller_unix=int(time.time()),
+                reported=sorted(export) if isinstance(export, dict) else None))
             require(start is None or start.returncode != 0, "Kata accepted StartContainer without an exec record")
             if config.get("qualification_exec_errno") and not network:
                 require(encrypted, "exec denial requires encrypted preparation")
@@ -414,6 +486,9 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
             check_execution(binding, export)
         if archive is None:
             save(out / "pack.json", export)
+        elif "origin" in archive:
+            from archive_delivery import write_once
+            write_once(out, "pack.json", raw)
         else:
             (out / "pack.json").write_bytes(raw)
         authorization = json.loads(bytes(admission["signed_authorization"]))["statement"]
@@ -491,7 +566,7 @@ def run_attempt(config, out, serial, rpc_socket, guest_address):
 def execute(config, out):
     require(os.getuid() > 0, "controller must use an unprivileged service UID")
     if config.get("pod"):
-        require(config.get("caa", {}).get("already_booting") is True and config.get("archive")
+        require(config.get("caa", {}).get("already_booting") is True and config.get("archive", {}).get("publication")
                 and config.get("authority_tls"), "AKS requires a CAA-created VM and private archive services")
     if config.get("caa") is None:
         require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", config["attempt_id"]), "invalid attempt ID")

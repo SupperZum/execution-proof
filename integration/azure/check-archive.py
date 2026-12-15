@@ -1,6 +1,5 @@
 """Replay an independently enrolled encrypted attempt through the collector after restart."""
 import argparse
-import base64
 from contextlib import closing, contextmanager
 import json
 from pathlib import Path
@@ -163,7 +162,9 @@ def check(args, tmp):
     archived = JournalStore(journal, tmp)
     archived.bind_signer(signer)
     assert archived.register(trust, challenge) == attempt
-    archived.mark_missing(attempt, "sender_offline")
+    # Read an old provisional outage marker as pending across upgrades.
+    journal.request(digest(attempt.encode()) + "/loss", encode("sender_offline"))
+    assert json.loads(archived.fetch(attempt, None))["delivery"] == "pending"
     assert archived.submit(attempt, pack, verify, signer) == encode(receipt)
     recovered = JournalStore(journal, tmp)
     recovered.bind_signer(signer)

@@ -6,7 +6,7 @@ import tempfile
 import threading
 import unittest
 
-from node_evidence import collect, Handler, PrivateServer, query
+from node_evidence import collect, Handler, PrivateServer, query, readiness
 from unittest.mock import patch
 import importlib
 from test_tls_api import issue
@@ -51,6 +51,31 @@ class NodeEvidenceTest(unittest.TestCase):
         self.receipt.write_text(json.dumps({"sandbox_id": self.sid,
             "forwarder_sha384": hashlib.sha384(self.apf.read_bytes()).hexdigest()}))
 
+    def test_daemonset_preflight_and_projection(self):
+        from node_evidence import probe_self, project
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        cfg = dict(self.cfg, node={"bootID":boot})
+        ref = "fixture.invalid/test@sha256:" + "4"*64
+        for row in (self.docs["inspect"]["status"], self.docs["ps"]["containers"][0]):
+            row.update(image={"image":row["imageRef"], "userSpecifiedImage":ref, "annotations":{"bad":"private"}},
+                       imageId=row["imageRef"], metadata={"name":"evidence", "attempt":0})
+            self.assertEqual(project(row)["image"]["userSpecifiedImage"], ref)
+            self.assertNotIn("private", str(project(row)))
+        def run(cmd, *args):
+            if cmd == "inspect":
+                self.assertEqual(args, ("--quiet","-o","json",self.cid))
+            else:
+                self.assertEqual(args, ("--label","io.kubernetes.pod.uid="+self.uid,"-o","json"))
+            return self.docs[cmd]
+        result = probe_self(cfg, self.uid, run)
+        self.assertEqual(result["list"]["userSpecifiedImage"], hashlib.sha256(ref.encode()).hexdigest())
+        self.assertNotIn(ref, str(result))
+        self.assertNotIn("private", str(result))
+        for row, changes in [(cfg["node"], dict(bootID="changed")), (self.docs["inspect"]["status"], dict(id="d"*64)),
+                             (self.docs["ps"], dict(containers=[]))]:
+            with patch.dict(row, changes), self.assertRaises(ValueError):
+                probe_self(cfg, self.uid, run)
+
     def test_alias_digest_and_private_key_rejections(self):
         run = lambda name, *unused: self.docs[name]
         for cid in ["../outside", "f" * 64]:
@@ -69,6 +94,7 @@ class NodeEvidenceTest(unittest.TestCase):
         controller = issue(self.root, "controller", ca)
         issue(self.root, "other", ca)
         reader = issue(self.root, "reader", ca)
+        gate = issue(self.root, "readiness", ca)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.verify_mode = ssl.CERT_REQUIRED
@@ -93,6 +119,23 @@ class NodeEvidenceTest(unittest.TestCase):
                 self.assertNotIn("forwarder", current)
                 with self.assertRaises(ValueError):
                     query(endpoint("other"), self.uid)
+                node = dict(name="node", uid=self.uid, bootID=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+                facts = dict(boot_id=node["bootID"], node=node["name"],uid=self.uid,active="stock",
+                             started_utc="start",checked_utc="end",identity=dict(appid="a",oid="o",tid="t",aud="arm"),
+                             results=dict(stock=dict(http=200), outside=dict(http=403)))
+                path = self.root/".aks-readiness.json"
+                path.write_text(json.dumps(facts))
+                with patch.dict(server.cfg,node=node,readiness_reader_sha256=gate[0].fingerprint(hashes.SHA256()).hex()):
+                    self.assertEqual(readiness(endpoint("readiness"),self.uid,"f"*64)["probe"],facts)
+                    for role in ("controller","reader","other"):
+                        with self.assertRaises(ValueError):
+                            readiness(endpoint(role), self.uid,"f"*64)
+                    with self.assertRaises(ValueError):
+                        query(endpoint("readiness"),self.uid)
+                    for bad in (dict(facts,extra="omit"),dict(facts,boot_id="other")):
+                        path.write_text(json.dumps(bad))
+                        with self.assertRaises(ValueError):
+                            readiness(endpoint("readiness"),self.uid,"f"*64)
 
                 def rejected(phase, reason, *, cid=None):
                     with self.assertLogs("node_evidence", "WARNING") as caught:

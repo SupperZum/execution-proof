@@ -23,7 +23,8 @@ class Enrollment(unittest.TestCase):
         self.issuer = pod_issuer.Issuer(base.cfg, base.journal)
         self.task = dict(id=cid, podSandboxId="sandbox-a", metadata={"name":"app","attempt":0},
                          labels={"io.kubernetes.pod.uid":f.selection["uid"]},
-                         image={"image":f.selection["image"]}, imageRef="sha256:" + f.selection["config_sha256"])
+                         image={"image":f.selection["image"]}, imageId="sha256:" + f.selection["config_sha256"],
+                         imageRef="sha256:" + f.selection["config_sha256"])
         self.obs = dict(caa=f.caa, sandbox=f.sandbox, node=deepcopy(self.node), nonce=self.value["caa"]["nonce"],
                         listed={"containers":[]}, pending=self.task)
         pod_issuer.observe.return_value = f.pod, self.obs
@@ -97,3 +98,57 @@ class Enrollment(unittest.TestCase):
                     run.delivery_window(phase,job,signed,signed,grant)
             with patch.object(run.time,"time",side_effect=[997,1005]),patch.object(run.time,"sleep"),self.assertRaises(RuntimeError):
                 run.delivery_window(phase,job,signed,signed,grant)
+
+    def test_resolved_image_enrollment_and_confirmed_readback(self):
+        scope = self.value["pod"]
+        ref, config = scope["image"], self.task["imageRef"]
+        self.task.update(image=dict(image=config, userSpecifiedImage=ref), imageId=config)
+        self.obs["listed"]["containers"].append(self.obs.pop("pending"))
+        with patch.object(self.issuer, "sign", return_value={}):
+            self.issuer.enroll(self.value)
+        self.f.pod.update(status=dict(phase="Running", containerStatuses=[
+            dict(name="app", restartCount=0, containerID="containerd://"+self.task["id"], state=dict(running={}))]))
+        status = dict(self.task, state="CONTAINER_RUNNING", imageRef=ref)
+        self.obs["container"] = {"status": status}
+        for name in (config, ref, "registry/repo:local"):
+            status["image"] = dict(image=name, userSpecifiedImage="")
+            binding.confirm(self.value, self.f.selection, self.f.pod, self.obs, self.f.arm, 1000)
+        evidence = self.issuer.evidence(self.f.pod, self.obs, self.f.arm, 1000, self.value)
+        binding.confirm(self.value, self.f.selection, evidence["pod"], evidence, evidence["arm"], 1000)
+        for obj, key, value in (
+            (self.task["image"], "userSpecifiedImage", "foreign@"+ref.split("@")[1]),
+            (self.task["image"], "userSpecifiedImage", ""),
+            (self.task["image"], "image", "sha256:" + "1"*64),
+            (self.task, "imageId", "sha256:" + "2"*64),
+            (status, "imageRef", "foreign@"+ref.split("@")[1]),
+            (status, "imageId", "sha256:" + "3"*64),
+            (status["image"], "image", "foreign:local"),
+            (status["image"], "userSpecifiedImage", "foreign:local"),
+        ):
+            with self.subTest(key=key), patch.dict(obj, {key:value}), self.assertRaises(ValueError):
+                binding.confirm(self.value, self.f.selection, evidence["pod"], evidence, evidence["arm"], 1000)
+        for obj, key in ((self.task["image"], "userSpecifiedImage"), (self.task, "imageId"),
+                         (status, "imageId"), (status, "imageRef")):
+            with patch.dict(obj), self.assertRaises(ValueError):
+                del obj[key]
+                binding.confirm(self.value, self.f.selection, evidence["pod"], evidence, evidence["arm"], 1000)
+
+    def test_original_reference_conflict_before_signing(self):
+        self.task["image"]["userSpecifiedImage"] = "other@sha256:" + "ab"*32
+        with patch.object(self.issuer,"sign",return_value={}) as sign:
+            with self.assertRaisesRegex(ValueError, "userSpecifiedImage"):
+                self.issuer.enroll(self.value)
+            self.assertFalse(self.issuer.log.slots)
+            sign.assert_not_called()
+
+    def test_pending_config_and_sanitized_trace(self):
+        self.task["image"] = dict(image=self.task["imageRef"], userSpecifiedImage=self.f.selection["image"])
+        with patch.object(self.issuer,"sign",return_value={}) as sign:
+            trace = {}
+            with patch.dict(self.task["image"], image="sensitive.invalid/secret"), self.assertRaises(ValueError):
+                self.issuer.enroll(self.value, trace)
+            self.assertNotIn("sensitive", str(trace))
+            self.assertEqual(trace["images"]["pending"]["image"], "other")
+            self.assertFalse(self.issuer.log.slots)
+            self.issuer.enroll(self.value)
+            sign.assert_called_once()

@@ -1,10 +1,42 @@
 """Conditional decisions in a tenant-operated locked Azure Blob container."""
+from contextlib import closing
 from email.utils import formatdate
+from http.client import IncompleteRead, RemoteDisconnected
+import os
 import re
+import ssl
+import time
 from urllib.error import HTTPError
 from urllib.request import Request
 
 from arm_identity import ARM, _bounded_json, _managed_session, uuid_text
+
+
+def decision_request(endpoint, method, path, body, limit):
+    """Retry one lost reply with the original request to an immutable decision slot."""
+    deadline = time.monotonic() + 90
+    for first in (True, False):
+        try:
+            with closing(endpoint.connection()) as conn:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("decision request expired")
+                conn.timeout = remaining
+                conn.request(method, path, body, {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                if response.status != 200:
+                    return response, None
+                length = response.getheader("Content-Length", "")
+                if (response.getheader("Transfer-Encoding") or not re.fullmatch("[0-9]{1,8}", length)
+                        or not 0 < int(length) <= limit):
+                    raise ValueError("invalid decision response length")
+                raw = response.read(int(length))
+                if len(raw) != int(length):
+                    raise IncompleteRead(b"")
+                return response, raw
+        except (RemoteDisconnected, ConnectionResetError, BrokenPipeError, IncompleteRead, ssl.SSLEOFError):
+            if not first:
+                raise
 
 
 class BlobJournal:
@@ -16,13 +48,19 @@ class BlobJournal:
             raise ValueError("invalid journal scope")
         self.url = f"https://{account}.blob.core.windows.net/{container}/{scope}/"
         self.client_id = uuid_text(config["identity_client_id"])
+        self.workload = None
+        if "workload_identity" in config:
+            from aks_identity import Workload
+            self.workload = Workload(config["workload_identity"],self.client_id)
+        elif "AZURE_FEDERATED_TOKEN_FILE" in os.environ:
+            raise ValueError("workload requires an explicit journal identity")
         subscription = uuid_text(config["subscription_id"])
         group = config["resource_group"]
         if not re.fullmatch(r"[A-Za-z0-9_.()-]{1,90}", group):
             raise ValueError("invalid journal resource group")
         resource = (f"/subscriptions/{subscription}/resourceGroups/{group}/providers/Microsoft.Storage/"
                     f"storageAccounts/{account}/blobServices/default/containers/{container}")
-        opener, headers = _managed_session(self.client_id)
+        opener, headers = self.session(ARM)
         def properties(path):
             uri = ARM + path + "?api-version=2024-01-01"
             document = _bounded_json(opener, uri, headers, 65536)
@@ -38,8 +76,13 @@ class BlobJournal:
                 or service.get("isVersioningEnabled")):
             raise ValueError("journal requires locked container-wide retention without version replacement")
 
+    def session(self, resource):
+        if self.workload is not None:
+            return self.workload.session(resource)
+        return _managed_session(self.client_id,resource)
+
     def request(self, action, data=None):
-        opener, headers = _managed_session(self.client_id, "https://storage.azure.com/")
+        opener, headers = self.session("https://storage.azure.com/")
         headers["x-ms-version"] = "2023-11-03"
         headers["x-ms-date"] = formatdate(usegmt=True)
         if data is not None:

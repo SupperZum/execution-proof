@@ -2,7 +2,7 @@
 # Run on the controller after installation of all five per-job roles.
 set -euo pipefail
 job=$2
-[[ "$job" =~ ^accept-[a-z0-9-]{1,30}$ ]]
+[[ "$job" =~ ^(accept-[a-z0-9-]{1,30}|aks-[a-f0-9]{28})$ ]]
 unit=onb17-outbox@$job.service
 session=onb17-pod-session@$job.service
 controller=onb17-pod-controller@$job.service

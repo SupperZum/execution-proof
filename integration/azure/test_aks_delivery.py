@@ -176,11 +176,15 @@ class Delivery(unittest.TestCase):
             Path(verify["trust"]).write_bytes(encode(trust))
             intent, expected = (read(src / "attempt" / name) for name in ("intent.json", "expected-exec.json"))
             pack = (src / "attempt/pack.json").read_bytes()
+            manifest = intent["statement"]["selected_manifest_sha256"]
+            ctrl["pod"]["selection"]["manifest_sha256"] = manifest
+            for target in (cfg, ctrl["archive"]):
+                target["publication"].update(trust_sha384=digest(encode(trust)), manifest_sha256=manifest)
             replay = AzureVerifier(*(Path(collector[k]) for k in ("runtime", "manifest", "policy")))
             verdict = replay.replay(pack, encode(trust), intent, expected)
         else:
             trust = read(Path(verify["trust"]))
-            intent = {"statement": {"attempt_id": "az-test"}}
+            intent = {"statement": {"attempt_id": "az-test", "selected_manifest_sha256": "ab"*32}}
             expected = {"container_id": "b"*64}
             verdict = dict(profile=PROFILE, version=2, claim="exec_committed", status="verified_exec",
                            attempt_id="az-test", identity_scope="authorized_workload_attempt",
@@ -211,12 +215,35 @@ class Delivery(unittest.TestCase):
         with self.assertRaises(ValueError):
             sender.ready(dict(cfg, outbox="/other"), ctrl, self.job)
         context = delivery.enrollment(intent, expected, verdict)
-        (self.root / "pack.json").write_bytes(pack)
+        original = Path(cfg["origin"])
+        original.mkdir(mode=0o700)
+        delivery.write_once(original,"pack.json",pack)
         control = Mock()
-        with self.assertRaises(TimeoutError):
-            delivery.deliver_archive(dict(ctrl["archive"], timeout_seconds=0), self.root, trust, context, control)
+        # Lose the process before publishing, while the outbox still has no row.
+        inputs = self.root / "submission.json"
+        inputs.write_bytes(encode([cfg, trust, context]))
+        child = subprocess.run([sys.executable, "-B", "-c", """
+import json, os, sys
+from pathlib import Path
+from archive_delivery import Outbox, checkpoint, encode
+cfg, trust, context = json.loads(Path(sys.argv[1]).read_bytes())
+root = Path(cfg["outbox"])
+root.mkdir(mode=0o700, exist_ok=True)
+Outbox(root)
+original = Path(cfg["origin"])
+checkpoint(cfg, original, (original / "pack.json").read_bytes(), encode(trust), encode(context))
+os._exit(31)
+""", inputs], cwd=HERE)
+        self.assertEqual(child.returncode, 31)
+        self.assertFalse((Path(cfg["outbox"])/"published").exists())
+        self.assertFalse(sender.drained(cfg))
+        with self.assertRaisesRegex(ValueError, "not queued"):
+            delivery.Outbox(Path(cfg["outbox"])).status(attempt)
         control.send.assert_not_called()
         queue, v, c, key = sender.ready(cfg, ctrl, self.job)
+        self.assertEqual(queue.status(attempt)["delivery"], "pending")
+        with self.assertRaises(TimeoutError):
+            delivery.deliver_archive(dict(ctrl["archive"], timeout_seconds=0), original, trust, context, control)
         with closing(c.connection()) as conn:
             conn.request("PUT", f"/v1/attempts/{attempt}/pack", pack)
             self.assertEqual(conn.getresponse().status, 404)
@@ -224,6 +251,30 @@ class Delivery(unittest.TestCase):
             self.assertEqual(sender.flush(queue, v, c, key), 1)
         remote.assert_called_once_with(verify["tenant_issuer_tls"], confirmed=True)
         self.assertIsNone(store.fetch(attempt, "receipt"))
+        # Admission needs both mTLS endpoints. Losing either during delivery
+        # leaves one durable submission and no message to the guest.
+        for listener, settings in ((verifier, verify), (collector_server, tls)):
+            settings["port"] = listener.server_port
+            listener.shutdown()
+            listener.server_close()
+            with self.assertRaises(OSError):
+                sender.ready(cfg, ctrl, self.job)
+            self.assertEqual(sender.flush(queue, v, c, key), 1)
+            self.assertFalse(sender.drained(cfg))
+            with closing(queue.connect()) as db:
+                self.assertEqual(db.execute("SELECT attempt,pack,ack FROM deliveries").fetchall(),
+                                 [(attempt, pack, None)])
+            self.assertIsNone(store.fetch(attempt, "receipt"))
+            self.assertIsNone(store.fetch(attempt, "verdict"))
+            control.send.assert_not_called()
+            if listener is verifier:
+                verifier = registration.server(verify)
+                self.serve(verifier)
+            else:
+                Path(collector["tls"]).write_bytes(encode(tls))
+                collector_server = service(collector["tls"], store, self.signer, replay)
+                self.serve(collector_server)
+            queue, v, c, key = sender.ready(cfg, ctrl, self.job)
         # Drop the response after the immutable journal accepted the archive.
         original = store.submit
         def lose(*args):
@@ -237,14 +288,37 @@ class Delivery(unittest.TestCase):
         collector_server.store = JournalStore(journal, self.root)
         queue = delivery.Outbox(Path(cfg["outbox"]))
         self.assertEqual(sender.flush(queue, v, c, Ed25519PrivateKey.generate().public_key()), 1)
+        # A fresh sender must recover the first committed ACK through both mTLS routes.
+        for role, data in (("controller", ctrl), ("outbox", cfg)):
+            path = out / "controller/etc/onb17" / role / (self.job + ".json")
+            path.write_bytes(encode(data))
+        subprocess.run([sys.executable, "-B", HERE / "archive-sender.py", path, "--once"], check=True, timeout=45,
+                       env={k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"})
+        self.assertTrue(sender.drained(cfg))
         self.assertEqual(sender.flush(queue, v, c, key), 0)
         self.assertEqual(journal.slots, snapshot)
         self.assertEqual(sum(k.endswith("/archive") for k in snapshot), 1)
+        with self.assertRaises(EOFError):
+            control.receive.side_effect = [{"attempt_id": attempt}, EOFError()]
+            delivery.deliver_archive(ctrl["archive"], Path(cfg["origin"]), trust, context, control)
+        self.assertEqual(journal.slots, snapshot)
+        self.assertFalse((self.root / "archive-ack.json").exists())
+        self.assertEqual(control.send.call_args.args, ({"archive_receipt": json.loads(receipt)},))
+        # A stored reply can be lost or damaged between queue recovery and
+        # delivery. Never forward unchecked bytes to an authenticated guest.
+        from cryptography.exceptions import InvalidSignature
+        invalid = dict(json.loads(receipt), signature="A"*86+"==")
+        control.reset_mock()
+        with patch.object(delivery.Outbox, "status", return_value={"receipt": invalid}):
+            control.receive.side_effect = [{"attempt_id": attempt}]
+            with self.assertRaises(InvalidSignature):
+                delivery.deliver_archive(ctrl["archive"], Path(cfg["origin"]), trust, context, control)
+            control.send.assert_called_once_with({"request_archive_status": True})
         with self.assertRaisesRegex(ValueError, "guest did not confirm"):
             control.receive.side_effect = [{"attempt_id": attempt}, {"attempt_id": "az-other"}]
-            delivery.deliver_archive(ctrl["archive"], self.root, trust, context, control)
+            delivery.deliver_archive(ctrl["archive"], Path(cfg["origin"]), trust, context, control)
         control.receive.side_effect = [{"attempt_id": attempt}, {"attempt_id": attempt, "pack_sha384": digest(pack)}]
-        ack = delivery.deliver_archive(ctrl["archive"], self.root, trust, context, control)
+        ack = delivery.deliver_archive(ctrl["archive"], Path(cfg["origin"]), trust, context, control)
         self.assertEqual(ack["receipt"], json.loads(receipt))
         self.assertEqual(store.fetch(attempt, "pack"), pack)
 
@@ -283,7 +357,6 @@ class Delivery(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(which="az-other")
             from copy import deepcopy
-            from cryptography.exceptions import InvalidSignature
             for field in ("signature","event_id","attempt_id","record_sha384"):
                 bad = deepcopy(ack)
                 if field=="signature":

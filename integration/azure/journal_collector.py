@@ -59,15 +59,19 @@ class JournalStore:
         trust, challenge = (b64decode(v, validate=True) for v in json.loads(reg))
         if store.register(trust, challenge) != attempt:
             raise Conflict("archived registration belongs to a different attempt")
-        archived = self.journal.request(prefix + "archive")
-        if archived is not None:
-            store.path.write_bytes(archived)
+        # The original archive key also fences a definitive export loss. One
+        # conditional Blob write chooses between two complete SQLite snapshots.
+        decision = self.journal.request(prefix + "archive")
+        if decision is not None:
+            store.path.write_bytes(decision)
             if store.fetch(attempt, "trust") != trust or store.fetch(attempt, "challenge") != challenge:
                 raise Conflict("archive differs from retained registration")
         else:
+            # Older deployments recorded transient outages in a separate slot.
+            # Only a confirmed loss is a terminal result.
             loss = self.journal.request(prefix + "loss")
-            if loss is not None:
-                store.mark_missing(attempt, json.loads(loss))
+            if loss is not None and json.loads(loss) == "export_lost":
+                store.mark_missing(attempt, "export_lost")
         return store
 
     def submit(self, attempt, pack, verify, signer):
@@ -75,6 +79,8 @@ class JournalStore:
             store = self.restore(attempt, Path(tmp))
             if store is None:
                 raise KeyError(attempt)
+            if json.loads(store.fetch(attempt, None))["delivery"] == "unproven":
+                raise Conflict("export was already declared lost")
             # The shared collector signs only after its offline verifier accepts.
             acknowledged = store.submit(attempt, pack, verify, signer)
             slot = digest(attempt.encode()) + "/archive"
@@ -90,12 +96,21 @@ class JournalStore:
             return store.fetch(attempt, field) if store else None
 
     def mark_missing(self, attempt, reason=None):
+        if reason != "export_lost":
+            raise ValueError("a transient outage must remain pending")
         with tempfile.TemporaryDirectory(dir=self.scratch) as tmp:
             store = self.restore(attempt, Path(tmp))
             if not store:
                 raise Conflict("unknown attempt")
+            if json.loads(store.fetch(attempt, None))["delivery"] == "unproven":
+                return
             store.mark_missing(attempt, reason)
-            self.fixed(digest(attempt.encode()) + "/loss", encode(reason))
+            slot = digest(attempt.encode()) + "/archive"
+            chosen = self.put(slot, store.path.read_bytes())
+            store.path.write_bytes(chosen)
+            if json.loads(store.fetch(attempt, None)) != {
+                    "attempt_id": attempt, "delivery": "unproven", "reason": reason}:
+                raise Conflict("archive won the final decision")
 
 
 class AgentSigner:
@@ -130,16 +145,24 @@ def load_signer(config):
     return signer
 
 
+def listener(config, journal, signer, *, sidecar=False):
+    store = JournalStore(journal, config["scratch"])
+    store.bind_signer(signer)
+    engine = AzureVerifier
+    if sidecar:
+        from aks_replay import ArchiveVerifier
+        engine = ArchiveVerifier
+    verify = engine(*(Path(config[k]) for k in ("runtime", "manifest", "policy")))
+    return service(config["tls"], store, signer, verify)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path)
     config = json.loads(parser.parse_args().config.read_bytes())
     os.umask(0o077)
     signer = load_signer(config)
-    store = JournalStore(BlobJournal(config, "collector-v1", 24 << 20), config["scratch"])
-    store.bind_signer(signer)
-    verify = AzureVerifier(*(Path(config[k]) for k in ("runtime", "manifest", "policy")))
-    with service(config["tls"], store, signer, verify) as server:
+    with listener(config, BlobJournal(config, "collector-v1", 24 << 20), signer) as server:
         server.serve_forever()
 
 

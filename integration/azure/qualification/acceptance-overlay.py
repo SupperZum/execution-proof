@@ -1,4 +1,4 @@
-"""Prepare Go overlays exclusively for the Azure acceptance binaries."""
+"""Reproduce legacy acceptance binaries from sources predating the AKS build tag."""
 import argparse
 import json
 from pathlib import Path
@@ -9,11 +9,13 @@ parser.add_argument("output", type=Path)
 parser.add_argument("fixtures", type=Path)
 args = parser.parse_args()
 out = args.output.resolve()
-out.mkdir(parents=True, exist_ok=True)
 src = args.sources.resolve()
 kata = src / "kata-launch-dev/src/runtime/virtcontainers"
 caa = src / "cloud-api-adaptor/src/cloud-api-adaptor/pkg/adaptor/cloud"
 azure = src / "cloud-api-adaptor/src/cloud-providers/azure"
+if any(path.exists() for path in (kata / "azure_aks.go", caa / "azure_aks.go", azure / "snp_aks.go")):
+    parser.error("Use qualification/build-azure-node.sh with tagged AKS sources")
+out.mkdir(parents=True, exist_ok=True)
 files = {}
 
 def amend(source, edits):

@@ -48,6 +48,60 @@ class ComputeAttemptTest(unittest.TestCase):
                 patch.object(controller.time, "sleep"):
             return controller.run_attempt(config, out, serial, None, "10.0.0.1")
 
+
+    def test_aks_clock_and_preparation_share_one_receive_deadline(self):
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            serial = Mock()
+            serial.receive.side_effect = [
+                ("azure-snp-challenge-clock", {"first": 99, "checked": 100}),
+                ("azure-snp-key-release", {"request": "same"}),
+            ]
+            window = {"not_before": 100, "expires": 280}
+            with patch.object(controller.time, "monotonic", side_effect=[10, 12, 14]), \
+                    patch.object(controller.time, "time", return_value=102.9):
+                self.assertEqual(controller.receive_preparation(
+                    serial, out, "attempt", window, 5), {"request": "same"})
+            # An Azure PodVM clock can trail the controller by seconds; the sample records it.
+            self.assertEqual(controller.read(out / "guest-clock.json"), {
+                "attempt_id": "attempt", "guest_checked": 100,
+                "controller_unix": 102, "guest_behind_s": 2,
+            })
+            self.assertLess(serial.receive.call_args.kwargs["timeout"], 45)
+            self.assertEqual(controller.read(out / "challenge-clock.json"), {
+                "attempt_id": "attempt", "first": 99, "checked": 100,
+                "not_before": 100, "expires": 280, "status": "valid",
+            })
+
+    def test_invalid_guest_clock_does_not_admit_or_leak(self):
+        for first, checked in ((False, 101), ("secret", 101), (99, 99), (99, 280),
+                               (90, 101), (280, 100), (101, 99)):
+            with self.subTest(first=first, checked=checked), TemporaryDirectory() as tmp:
+                serial = Mock()
+                serial.receive.return_value = ("azure-snp-challenge-clock", {
+                    "first": first, "checked": checked})
+                with self.assertRaises(RuntimeError):
+                    controller.receive_preparation(serial, Path(tmp), "attempt",
+                        {"not_before": 100, "expires": 280}, 5)
+                self.assertFalse(list(Path(tmp).iterdir()))
+
+    def test_time_rejection_bound_to_attempt_survives_secondary_io_error(self):
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            serial = Mock()
+            serial.receive.return_value = ("azure-snp-rejected", {
+                "stage": "capsule_challenge_expired", "extra": "secret",
+                "clock": {"first": 280, "checked": 280, "private": "secret"}})
+            with self.assertRaisesRegex(RuntimeError, "capsule_challenge_expired"):
+                controller.receive_preparation(serial, out, "attempt",
+                    {"not_before": 100, "expires": 280}, 5)
+            self.assertNotIn("secret", (out / "guest-rejection.json").read_text())
+            self.assertEqual(controller.read(out / "guest-rejection.json")["clock"]["attempt_id"], "attempt")
+            with patch.object(controller, "save", side_effect=OSError(30, "secret")), \
+                    self.assertRaisesRegex(RuntimeError, "early Azure guest rejection: capsule_challenge_expired"):
+                controller.receive_preparation(serial, out, "attempt",
+                    {"not_before": 100, "expires": 280}, 5)
+
     def test_unexpected_rejection_preserves_stage(self):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)

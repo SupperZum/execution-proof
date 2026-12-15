@@ -87,7 +87,23 @@ class LateEnrollmentTest(unittest.TestCase):
         ctx.verify_mode = ssl.CERT_REQUIRED
         ctx.load_cert_chain(self.root / "server.crt", self.root / "server.key")
         ctx.load_verify_locations(self.root / "ca.crt")
-        with PrivateServer(("127.0.0.1", 0), Handler) as server:
+        lost = []
+
+        class DropFirstDecision(Handler):
+            def send_response(self, code, message=None):
+                if code == 200 and self.command == "PUT" and not lost:
+                    lost.append(self.server.issuer.registered())
+                    self.close_connection = True
+                    self.wfile = self.enter_sink()
+                    return
+                super().send_response(code, message)
+
+            def enter_sink(self):
+                import io
+                self._headers_buffer = []
+                return io.BytesIO()
+
+        with PrivateServer(("127.0.0.1", 0), DropFirstDecision) as server:
             server.context, server.issuer = ctx, self.issuer
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
@@ -101,8 +117,10 @@ class LateEnrollmentTest(unittest.TestCase):
                 reader = endpoint("reader")
                 with self.assertRaises(ValueError):
                     remote(reader, self.binding)
-                with patch.object(self.issuer, "sign", side_effect=lambda st: {"statement": st, "signature": "ab"*64}):
+                with patch.object(self.issuer, "sign", side_effect=lambda st: {"statement": st, "signature": "ab"*64}) as signer:
                     record = remote(endpoint("controller"), self.binding)
+                signer.assert_called_once()
+                self.assertEqual(lost, [record])
                 self.assertEqual(remote(reader), record)
                 with self.assertRaises(ValueError):
                     remote(endpoint("foreign"))

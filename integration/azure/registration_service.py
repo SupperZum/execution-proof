@@ -17,7 +17,7 @@ from tls_api import PrivateServer
 
 
 class Enrollment:
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, sidecar=False):
         self.reader_context = cfg.get("reader_context")
         self.trust = encode(json.loads(bounded(Path(cfg["trust"]), TRUST_LIMIT)))
         self.issuer = cfg.get("tenant_issuer_tls")
@@ -29,7 +29,11 @@ class Enrollment:
         if (self.expected is None) == (self.authority is None):
             raise ValueError("select one independent source of execution expectations")
         self.registrar_tls = Path(cfg["registrar_tls"])
-        self.verifier = AzureVerifier(*(Path(cfg[k]) for k in ("runtime", "manifest", "policy")))
+        engine = AzureVerifier
+        if sidecar:
+            from aks_replay import ArchiveVerifier
+            engine = ArchiveVerifier
+        self.verifier = engine(*(Path(cfg[k]) for k in ("runtime", "manifest", "policy")))
 
     def selected_intent(self):
         if self.intent is None:
@@ -110,7 +114,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def server(cfg):
+def server(cfg, *, sidecar=False):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(cfg["cert"], cfg["tls_key"])
@@ -119,7 +123,7 @@ def server(cfg):
     pin = cfg["sender_sha256"]
     if not re.fullmatch(r"[0-9a-f]{64}", pin):
         raise ValueError("invalid sender certificate fingerprint")
-    registration = Enrollment(cfg)
+    registration = Enrollment(cfg, sidecar=sidecar)
     listener = PrivateServer((cfg["host"], cfg["port"]), Handler)
     listener.context, listener.sender_pin, listener.enrollment = context, pin, registration
     return listener

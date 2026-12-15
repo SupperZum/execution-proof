@@ -3,10 +3,11 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 import re
 import subprocess
 import time
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
@@ -73,16 +74,26 @@ def _bounded_json(opener, url, headers, limit):
     return json.loads(data)
 
 
+def _imds_token(opener, client_id, resource):
+    parameters = {"api-version": "2018-02-01", "resource": resource}
+    if client_id:
+        parameters["client_id"] = uuid_text(client_id)
+    return _bounded_json(opener, IMDS_TOKEN + "?" + urlencode(parameters), {"Metadata": "true"}, 32 << 10)
+
+
 def _managed_session(client_id, resource=ARM):
     # Neither the link-local token request nor the ARM token follows redirects
     # or passes through an environment-configured proxy.
     opener = build_opener(ProxyHandler({}), _NoRedirect())
-    parameters = {"api-version": "2018-02-01", "resource": resource}
-    if client_id:
-        parameters["client_id"] = uuid_text(client_id)
-    identity = _bounded_json(
-        opener, IMDS_TOKEN + "?" + urlencode(parameters), {"Metadata": "true"}, 32 << 10
-    )
+    broker = os.environ.get("ONB17_IDENTITY_SOCKET")
+    if broker:
+        # Shared service VM: only the identity broker may reach IMDS. It selects
+        # the managed identity from the caller's Unix account, never from input.
+        from aks_identity_broker import request_token
+
+        identity = request_token(broker, uuid_text(client_id), resource)
+    else:
+        identity = _imds_token(opener, client_id, resource)
     token = identity["access_token"]
     if identity["token_type"] != "Bearer" or not re.fullmatch(r"[A-Za-z0-9_.~+/-]+=*", token):
         raise ValueError("invalid managed-identity token response")
@@ -113,7 +124,12 @@ def start_enrolled_vm(resource_id, *, client_id=None):
             raise ValueError("unexpected Azure VM start status")
 
 
-def wait_for_stopped_vm(resource_id, *, client_id=None):
+def wait_for_stopped_vm(resource_id, *, client_id=None, deletion_ends_guest=False):
+    """Return "stopped" once ARM reports the VM stopped or deallocated.
+
+    With deletion_ends_guest, a VM whose owner deletes it after the guest stops
+    (an AKS PodVM removed by CAA) may instead disappear: ARM 404 returns "deleted".
+    """
     resource_id = resource_id.lower()
     vm_path = VM_RESOURCE_ID.fullmatch(resource_id)
     if not vm_path:
@@ -123,10 +139,16 @@ def wait_for_stopped_vm(resource_id, *, client_id=None):
     url = ARM + resource_id + "/instanceView?" + urlencode({"api-version": COMPUTE_API_VERSION})
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
-        view = _bounded_json(opener, url, headers, 1 << 20)
-        if any(status["code"] in {"PowerState/stopped", "PowerState/deallocated"}
-               for status in view["statuses"]):
-            return
+        try:
+            view = _bounded_json(opener, url, headers, 1 << 20)
+        except HTTPError as error:
+            if deletion_ends_guest and error.code == 404:
+                return "deleted"
+            raise
+        # A VM in transition can return an instance view without statuses.
+        if any(status.get("code") in {"PowerState/stopped", "PowerState/deallocated"}
+               for status in view.get("statuses", ())):
+            return "stopped"
         time.sleep(2)
     raise TimeoutError("enrolled VM did not complete its previous shutdown")
 

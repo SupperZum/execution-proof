@@ -98,29 +98,71 @@ def enroll(state, job_id, selection, pod, sandbox, caa, arm, container_id, peer,
         return binding
 
 
-def check_container(scope, cid, listed, container=None):
+def check_image(scope, task, source, trace=None):
+    """Check the kubelet request and the two different containerd readbacks."""
+    where = "cri." + source
+    spec = task.get("image")
+    if not isinstance(spec, dict):
+        raise ValueError(where + ": image=missing")
+    ref = scope["image"]
+    manifest = "sha256:" + scope["manifest_sha256"]
+    if "config_sha256" not in scope:
+        compare(where, spec, {"image": ref})
+        if task.get("imageRef") not in (ref, manifest):
+            raise ValueError(where + ".imageRef=missing_or_conflict")
+        return
+
+    config = "sha256:" + scope["config_sha256"]
+    repo = ref.rsplit("@", 1)[0]
+    def kind(obj, key):
+        if key not in obj:
+            return "missing"
+        value = obj[key]
+        if not isinstance(value, str):
+            return "invalid"
+        if value in (ref, manifest, config, ""):
+            return {ref:"reference", manifest:"manifest", config:"config", "":"empty"}[value]
+        if re.fullmatch(re.escape(repo) + r":[A-Za-z0-9_][A-Za-z0-9._-]{0,127}", value):
+            return "repository_tag"
+        return "other"
+
+    fields = {key: kind(obj, key) for obj, key in (
+        (spec, "image"), (spec, "userSpecifiedImage"), (task, "imageRef"), (task, "imageId"))}
+    if trace is not None:
+        # Only bounded categories enter diagnostics, never untrusted registry values.
+        trace.setdefault("images", {})[source] = fields
+    if source == "status":
+        # A tag may replace the display name only. Both immutable identifiers
+        # remain mandatory, as does the independently checked list row.
+        compare(where, task, {"imageRef":ref, "imageId":config})
+        if fields["image"] not in ("reference", "config", "repository_tag"):
+            raise ValueError(where + ": image=conflict")
+        if fields["userSpecifiedImage"] not in ("reference", "empty", "missing"):
+            raise ValueError(where + ": userSpecifiedImage=conflict")
+    else:
+        compare(where, task, {"imageRef":config})
+        if source == "list" or "imageId" in task:
+            compare(where, task, {"imageId":config})
+        # Kubelet may set Image to the resolved config digest. In that case
+        # only UserSpecifiedImage can bind the exact repository and manifest.
+        if fields["image"] not in ("config", "reference"):
+            raise ValueError(where + ": image=conflict")
+        if fields["image"] == "config" or "userSpecifiedImage" in spec:
+            compare(where, spec, {"userSpecifiedImage":ref})
+
+
+def check_container(scope, cid, listed, container=None, *, pending=False, trace=None):
     rows = listed["containers"]
     if not rows:
         raise ValueError("cri.ListContainers=empty")
     if len(rows) != 1:
         raise ValueError("cri.ListContainers=ambiguous")
     compare("cri.list", rows[0], {"podSandboxId":scope["sandbox_id"]})
-    for source, task in [("list", rows[0])] + ([("status", container["status"])] if container else []):
+    for source, task in [("pending" if pending else "list", rows[0])] + ([("status", container["status"])] if container else []):
         compare("cri." + source, task, {"id":cid})
         compare("cri." + source + ".metadata", task.get("metadata", {}), {"name":scope["container_name"],"attempt":0})
         compare("cri." + source + ".labels", task.get("labels", {}), {"io.kubernetes.pod.uid":scope["uid"]})
-        compare("cri." + source, task.get("image", {}), {"image":scope["image"]})
-        # containerd 2.3 uses the config digest for ListContainers and the
-        # repository digest for ContainerStatus. Never substitute one for the other.
-        refs = (scope["image"], "sha256:" + scope["manifest_sha256"])
-        if "config_sha256" in scope:
-            config = "sha256:" + scope["config_sha256"]
-            if source == "list":
-                refs = (config,)
-            if "imageId" in task:
-                compare("cri." + source, task, {"imageId": config})
-        if task.get("imageRef") not in refs:
-            raise ValueError("cri." + source + ".imageRef=missing_or_conflict")
+        check_image(scope, task, source, trace)
 
 
 def running(scope, pod, cid):
@@ -139,7 +181,7 @@ def running(scope, pod, cid):
         raise ValueError("kubernetes.status.running=missing")
 
 
-def confirm(binding, selection, pod, observed, arm, now):
+def confirm(binding, selection, pod, observed, arm, now, *, trace=None):
     scope = pod_scope(selection, pod, observed["sandbox"])
     vm, caa = binding["caa"], observed["caa"]
     recheck_arm(vm, arm, now)
@@ -148,7 +190,7 @@ def confirm(binding, selection, pod, observed, arm, now):
     compare("cri.status", observed["container"]["status"], {"state":"CONTAINER_RUNNING"})
     if scope != binding["pod"]:
         raise ValueError("enrollment.pod=conflict")
-    check_container(scope, vm["container_id"], observed["listed"], observed["container"])
+    check_container(scope, vm["container_id"], observed["listed"], observed["container"], trace=trace)
     running(scope, pod, vm["container_id"])
 
 

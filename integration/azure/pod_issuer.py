@@ -1,6 +1,5 @@
 """Scope a tenant-authorized workload to the pending CRI container exactly once."""
 import argparse
-from contextlib import closing
 from hashlib import sha256, sha384
 from http.server import BaseHTTPRequestHandler
 import json
@@ -16,7 +15,7 @@ import tempfile
 import time
 
 from arm_identity import readback
-from blob_journal import BlobJournal
+from blob_journal import BlobJournal, decision_request
 from caa_binding import _attempt_id, _fresh, bind_caa
 from pod_binding import observe, pod_scope, check_container, compare, audit
 
@@ -38,20 +37,17 @@ def remote(endpoint, binding=None, *, confirmed=False):
     path = "/v1/confirmed" if confirmed else "/v1/enrollment"
     start = time.monotonic()
     try:
-        with closing(Endpoint(Path(endpoint)).connection()) as conn:
-            conn.request("GET" if binding is None else "PUT", path,
-                         None if binding is None else encode(binding))
-            r = conn.getresponse()
-            body = r.read(LIMIT + 1)
-            phase = r.getheader("X-Enrollment-Phase")
-            phase = phase if phase in PHASES else "response"
-            attempt = binding.get("attempt_id") if binding else None
-            if not re.fullmatch("az-[0-9a-f]{32}", str(attempt)):
-                attempt = None
-            if r.status != 200 or len(body) > LIMIT:
-                raise ValueError(f"tenant enrollment HTTP {r.status} phase={phase} "
-                                 f"attempt={attempt} elapsed_ms={round((time.monotonic()-start)*1000)}")
-            return json.loads(body)
+        r, body = decision_request(Endpoint(Path(endpoint)), "GET" if binding is None else "PUT",
+                                   path, None if binding is None else encode(binding), LIMIT)
+        phase = r.getheader("X-Enrollment-Phase")
+        phase = phase if phase in PHASES else "response"
+        attempt = binding.get("attempt_id") if binding else None
+        if not re.fullmatch("az-[0-9a-f]{32}", str(attempt)):
+            attempt = None
+        if r.status != 200:
+            raise ValueError(f"tenant enrollment HTTP {r.status} phase={phase} "
+                             f"attempt={attempt} elapsed_ms={round((time.monotonic()-start)*1000)}")
+        return json.loads(body)
     except (OSError, http.client.HTTPException):
         raise ValueError("tenant enrollment transport unavailable") from None
 
@@ -119,7 +115,8 @@ class Issuer:
             trace.update(count=len(listed), source="ListContainers" if listed else "ContainerMetadata")
             if "pending" in observations:
                 listed = [*listed, observations["pending"]]
-            check_container(scope, candidate["container_id"], {"containers":listed})
+            check_container(scope, candidate["container_id"], {"containers":listed},
+                            pending="pending" in observations, trace=trace)
         elif "listed" in observations:
             check_container(scope, candidate["container_id"], observations["listed"])
         trace["phase"] = "binding"
@@ -169,7 +166,7 @@ class Issuer:
                            cloud["sku"], managed_identity=True, client_id=cloud["client_id"])
             trace["phase"] = "cri"
             now = int(time.time())
-            confirm(binding, self.job["selection"], pod, obs, arm, now)
+            confirm(binding, self.job["selection"], pod, obs, arm, now, trace=trace)
             proof = encode({"policy": self.policy, "binding": binding,
                             "readback": self.evidence(pod, obs, arm, now, binding)})
             if len(proof) > LIMIT:

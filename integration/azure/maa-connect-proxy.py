@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from ipaddress import IPv4Address
 import re
+import time
 
 PORT = 15152
 HEADER_BYTES = 8192
@@ -59,7 +60,7 @@ async def handle(reader, writer, peer_hosts, host, connect):
         writer.close()
 
 
-async def serve(bind, peers, host):
+async def serve(bind, peers, host, *, stop_epoch=None):
     active = set()
 
     async def client(reader, writer):
@@ -75,7 +76,18 @@ async def serve(bind, peers, host):
 
     server = await asyncio.start_server(client, str(bind), PORT, limit=HEADER_BYTES)
     async with server:
-        await server.serve_forever()
+        if stop_epoch is None:
+            await server.serve_forever()
+        else:
+            remaining = stop_epoch - time.time()
+            if not 0 < remaining <= 600 or len(peers) != 1:
+                raise ValueError("invalid attestation lease")
+            print("MAA_READY", flush=True)
+            try:
+                async with asyncio.timeout(remaining):
+                    await server.serve_forever()
+            except TimeoutError:
+                pass
 
 
 def main():
@@ -83,6 +95,7 @@ def main():
     parser.add_argument("--bind", type=IPv4Address, required=True)
     parser.add_argument("--peer", action="append", type=IPv4Address, required=True)
     parser.add_argument("--issuer", required=True)
+    parser.add_argument("--stop-epoch", type=int)
     args = parser.parse_args()
     peers = set(args.peer)
     if (not 1 <= len(peers) <= 2 or args.bind in peers
@@ -92,7 +105,7 @@ def main():
     host = args.issuer.removeprefix("https://")
     if args.issuer == host or not PRIVATE.fullmatch(host):
         parser.error("expected an exact Azure Attestation HTTPS issuer")
-    asyncio.run(serve(args.bind, {str(peer) for peer in peers}, host))
+    asyncio.run(serve(args.bind, {str(peer) for peer in peers}, host, stop_epoch=args.stop_epoch))
 
 
 if __name__ == "__main__":

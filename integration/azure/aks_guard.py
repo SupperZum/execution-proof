@@ -6,11 +6,11 @@ import sys
 import time
 
 
-def observed(row, now):
+def observed(row, now, *, retirement_only=False):
     when = datetime.fromisoformat(row["observed_at"])
     if (when.tzinfo is None or not 0 <= now - when.timestamp() <= 120
             or row["state"] != "Succeeded" or type(row["stop_epoch"]) is not int
-            or row["stop_epoch"] <= now):
+            or row["stop_epoch"] <= 0 or (not retirement_only and row["stop_epoch"] <= now)):
         raise ValueError("expired or invalid AKS observation")
     return when.timestamp()
 

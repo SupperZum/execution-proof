@@ -1,0 +1,98 @@
+--- a/confidential-data-hub/hub/src/gcp_production/azure_snp.rs
++++ b/confidential-data-hub/hub/src/gcp_production/azure_snp.rs
+@@ -402,8 +402,25 @@
+             let receipt: Signed<BootstrapReceipt> =
+                 checked(serde_json::from_slice(&receipt.signed_receipt))?;
+             checked(publication.send_receipt(&receipt).await)?;
+-            match checked(publication.read_execution::<HardwarePack>().await)? {
+-                Some(mut pack) => {
++            #[derive(Deserialize)]
++            #[serde(untagged)]
++            enum Outcome {
++                Denied(Fault),
++                Executed(Box<HardwarePack>),
++            }
++            match checked(publication.read_execution::<Outcome>().await)? {
++                Some(Outcome::Denied(fault)) => {
++                    let report = denied_execution(
++                        &fault,
++                        &input.launch.signed_intent.statement.attempt_id,
++                        &input.launch.container_id,
++                        sandbox.is_some() && release.is_some(),
++                    )
++                    .ok_or(Rejected)?;
++                    control.publish("unproven", &report).await?;
++                }
++                Some(Outcome::Executed(pack)) => {
++                    let mut pack = *pack;
+                     if pack.key_release.is_some() {
+                         return Err(Rejected);
+                     }
+@@ -640,6 +657,67 @@
+     signed_receipt: Vec<u8>,
+ }
+ 
++/// Qualification only: the Kata role's report of the kernel's EPERM.
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Fault {
++    onb17_execveat_frame: [u8; 8],
++    attempt_id: String,
++    container_id: String,
++}
++
++/// Accept a denial only for this attempt and container, after the sandbox was
++/// admitted and the key released, and only with the exact EPERM frame.
++fn denied_execution(fault: &Fault, attempt: &str, container: &str, armed: bool) -> Option<serde_json::Value> {
++    (armed
++        && fault.attempt_id == attempt
++        && fault.container_id == container
++        && fault.onb17_execveat_frame == *b"EXER\x01\x00\x00\x00")
++        .then(|| {
++            json!({"guest_errno": {
++                "attempt_id": attempt,
++                "container_id": container,
++                "syscall": "execveat",
++                "errno": 1,
++                "frame_hex": "4558455201000000",
++            }})
++        })
++}
++
++#[cfg(test)]
++mod execveat_denial_tests {
++    use super::{denied_execution, Fault};
++
++    fn fault(frame: [u8; 8], attempt: &str, container: &str) -> Fault {
++        Fault { onb17_execveat_frame: frame, attempt_id: attempt.into(), container_id: container.into() }
++    }
++
++    #[test]
++    fn same_attempt_container_and_eperm_only() {
++        let ok = *b"EXER\x01\x00\x00\x00";
++        let report = denied_execution(&fault(ok, "az-a", "cid"), "az-a", "cid", true).unwrap();
++        assert_eq!(report["guest_errno"]["errno"], 1);
++        assert_eq!(report["guest_errno"]["attempt_id"], "az-a");
++        for (f, armed) in [
++            (fault(ok, "az-b", "cid"), true),
++            (fault(ok, "az-a", "other"), true),
++            (fault(*b"EXER\x0d\x00\x00\x00", "az-a", "cid"), true),
++            (fault(*b"EXEC\x01\x00\x00\x00", "az-a", "cid"), true),
++            (fault(ok, "az-a", "cid"), false),
++        ] {
++            assert!(denied_execution(&f, "az-a", "cid", armed).is_none());
++        }
++    }
++
++    #[test]
++    fn frame_shape_is_exact() {
++        let short = r#"{"onb17_execveat_frame":[69,88,69,82,1,0,0],"attempt_id":"a","container_id":"c"}"#;
++        let extra = r#"{"onb17_execveat_frame":[69,88,69,82,1,0,0,0],"attempt_id":"a","container_id":"c","x":1}"#;
++        assert!(serde_json::from_str::<Fault>(short).is_err());
++        assert!(serde_json::from_str::<Fault>(extra).is_err());
++    }
++}
++
+ #[cfg(test)]
+ mod azure_permit_tests {
+     use super::*;

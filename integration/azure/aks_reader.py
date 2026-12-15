@@ -16,7 +16,8 @@ from verify_download import verify
 LIMITS = dict(pack=PACK_LIMIT, trust=TRUST_LIMIT, challenge=CHALLENGE_LIMIT, verdict=8192, receipt=8192)
 
 
-def download(endpoint, attempt, out):
+def download(endpoint, attempt, out, *, server_der_sha256=None):
+    from hashlib import sha256
     if not re.fullmatch("az-[a-z0-9-]{1,77}", attempt):
         raise ValueError("invalid attempt")
     client = Endpoint(endpoint)
@@ -25,6 +26,10 @@ def download(endpoint, attempt, out):
         for name, limit in LIMITS.items():
             with closing(client.connection()) as connection:
                 connection.timeout = 15
+                if server_der_sha256 is not None:
+                    connection.connect()
+                    if sha256(connection.sock.getpeercert(binary_form=True)).hexdigest() != server_der_sha256:
+                        raise ValueError("unapproved Collector peer")
                 connection.request("GET", f"/v1/attempts/{attempt}/{name}")
                 response = connection.getresponse()
                 raw = response.read(limit + 1)
@@ -36,7 +41,7 @@ def download(endpoint, attempt, out):
         Path(temp).rename(out)
 
 
-def replay(out, inputs, runtime, manifest, pins, attempt, ack):
+def replay(out, inputs, runtime, manifest, pins, attempt, ack, *, sidecar=False):
     # Pins and original inputs come from the auditor, not the downloaded bundle.
     if digest(manifest.read_bytes()) != pins["runtime_manifest_sha384"]:
         raise ValueError("untrusted runtime manifest")
@@ -47,14 +52,22 @@ def replay(out, inputs, runtime, manifest, pins, attempt, ack):
     if (receipt != encode(ack["receipt"]) or ack["guest"] != {
             "attempt_id":attempt, "pack_sha384":digest(bounded(out / "pack.json", PACK_LIMIT))}):
         raise ValueError("guest did not confirm this archive")
-    result = verify(out, runtime, manifest, inputs / "trust.json", inputs / "challenge.json",
-                    inputs / "collector.pem", azure_policy=inputs / "policy.json")
+    if sidecar:
+        from aks_replay import ArchiveVerifier
+        from verify_download import verify_archive
+
+        result = verify_archive(out, inputs / "trust.json", inputs / "challenge.json", inputs / "collector.pem",
+                                ArchiveVerifier(runtime, manifest, inputs / "policy.json"))
+    else:
+        result = verify(out, runtime, manifest, inputs / "trust.json", inputs / "challenge.json",
+                        inputs / "collector.pem", azure_policy=inputs / "policy.json")
     if result["attempt_id"] != attempt:
         raise ValueError("wrong archive attempt")
     return result
 
 
-def verify_pod(out, inputs, runtime, manifest, pins, attempt, ack, confirmed, retirement):
+def verify_pod(out, inputs, runtime, manifest, pins, attempt, ack, confirmed, retirement, *, sidecar=False):
+    from aks_lifecycle import retired
     from pod_binding import check, confirm
     b, evidence = confirmed["binding"], confirmed["readback"]
     job, selected = pins["job"], pins["selection"]
@@ -66,19 +79,16 @@ def verify_pod(out, inputs, runtime, manifest, pins, attempt, ack, confirmed, re
     trust = json.loads((inputs / "trust.json").read_bytes())
     validity = confirmed["intent"]["statement"]["validity"]
     when = evidence["observed_at_unix"]
+    retired(scope["uid"], vm["resource_id"], vm["vm_id"], retirement, after=when)
     if (confirmed["intent"] != registration["signed_intent"] or b["attempt_id"] != attempt
             or b["job_id"] != job or evidence["node"] != pins["node_identity"]
             or registration["expected"]["container_id"] != vm["container_id"]
             or trust["hardware"]["vm"] != pins["vm"] or evidence["arm"]["vm"] != pins["vm"]
             or any(trust["hardware"][k] != v for k,v in pins["boot"].items())
-            or not validity["not_before"] <= when < validity["expires"]
-            or retirement["status"] != "PASS" or not retirement["pod_and_peerpod_absent"]
-            or any(retirement[k][0] != 404 for k in ("vm_get","disk_get","nic_get"))
-            or retirement["uid"] != scope["uid"] or retirement["vm_id"].lower() != vm["vm_id"]
-            or retirement["vm"].lower() != vm["resource_id"]):
+            or not validity["not_before"] <= when < validity["expires"]):
         raise ValueError("independent AKS context differs")
     confirm(b, selected, evidence["pod"], evidence, evidence["arm"], when)
-    result = replay(out, inputs, runtime, manifest, pins, attempt, ack)
+    result = replay(out, inputs, runtime, manifest, pins, attempt, ack, sidecar=sidecar)
     check(b, selected, evidence["pod"], evidence["sandbox"], evidence["container"], evidence["listed"],
           evidence["arm"], json.loads((out / "pack.json").read_bytes()), result, when)
     return dict(result, uid=scope["uid"], manifest=scope["manifest_sha256"], vm_id=vm["vm_id"],

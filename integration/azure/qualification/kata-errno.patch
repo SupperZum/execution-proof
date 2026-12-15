@@ -1,0 +1,121 @@
+diff --git a/src/agent/src/azure_snp_role.rs b/src/agent/src/azure_snp_role.rs
+index cc05195..7de7939 100644
+--- a/src/agent/src/azure_snp_role.rs
++++ b/src/agent/src/azure_snp_role.rs
+@@ -248,6 +248,8 @@ async fn publish(
+             Err(_) => return unproven(channel, deadline).await,
+         }
+     };
++    // Hold the same task's diagnostic pipe across a possible RemoveContainer.
++    let mut qualification = tasks.qualification_reader(cid)?;
+     export(channel, &bootstrap, deadline).await?;
+     let receipt = loop {
+         ensure!(Instant::now() < deadline, "Azure SNP receipt deadline");
+@@ -285,6 +287,15 @@ async fn publish(
+             break;
+         }
+         if tasks.gcp_proof_unavailable(cid)? {
++            if launch.pod_enrollment.is_some() && denied_by_kernel(&mut qualification) {
++                let report = serde_json::json!({
++                    "onb17_execveat_frame": EXECVEAT_EPERM,
++                    "attempt_id": intent.statement().attempt_id,
++                    "container_id": cid,
++                });
++                export(channel, &report, deadline).await?;
++                return wait_stop(channel, deadline).await;
++            }
+             return unproven(channel, deadline).await;
+         }
+         tokio::time::sleep(POLL).await;
+@@ -330,3 +341,34 @@ mod receipt_clock_tests {
+         assert!(receipt_clock_lag(u64::MAX, 0).is_err());
+     }
+ }
++
++/// Qualification only: the exact frame the patched launcher writes when the
++/// kernel answers the final execveat with EPERM.
++const EXECVEAT_EPERM: [u8; 8] = *b"EXER\x01\x00\x00\x00";
++
++/// Read at most one byte past the frame. A short, longer or different frame,
++/// including another errno, is not a proven denial.
++fn denied_by_kernel(diagnostic: &mut impl std::io::Read) -> bool {
++    use std::io::Read;
++    let mut frame = Vec::with_capacity(9);
++    diagnostic.take(9).read_to_end(&mut frame).is_ok() && frame == EXECVEAT_EPERM
++}
++
++#[cfg(test)]
++mod execveat_frame_tests {
++    use super::{denied_by_kernel, EXECVEAT_EPERM};
++
++    #[test]
++    fn only_the_exact_eperm_frame_counts() {
++        assert!(denied_by_kernel(&mut &EXECVEAT_EPERM[..]));
++        for other in [
++            &b""[..],
++            &b"EXER\x01\x00\x00"[..],
++            &b"EXER\x0d\x00\x00\x00"[..],
++            &b"EXER\x01\x00\x00\x00\x00"[..],
++            &b"EXEC\x01\x00\x00\x00"[..],
++        ] {
++            assert!(!denied_by_kernel(&mut &other[..]), "{other:?}");
++        }
++    }
++}
+diff --git a/src/agent/src/final_task_runtime.rs b/src/agent/src/final_task_runtime.rs
+index d4d8b9d..fbd244e 100644
+--- a/src/agent/src/final_task_runtime.rs
++++ b/src/agent/src/final_task_runtime.rs
+@@ -71,6 +71,7 @@ struct Running {
+     attempt: Arc<Attempt>,
+     release: Option<ReleaseGate>,
+     io: TaskIo,
++    qualification: OwnedFd,
+     starting: bool,
+ }
+ enum State {
+@@ -407,7 +408,9 @@ impl FinalTaskRuntime {
+         let generation = registry.generation;
+         let (input, input_writer) = pipe()?;
+         let (output_reader, output) = pipe()?;
+-        let (error_reader, error) = pipe()?;
++        // Keep the kernel result private even if the runtime polls stderr before Start.
++        let (qualification, error) = pipe()?;
++        let (error_reader, _) = pipe()?;
+         let prepared = PreparedExec::new(ExecInputs {
+             root: plan.root_fd(),
+             cwd: plan.cwd_fd(),
+@@ -441,6 +444,7 @@ impl FinalTaskRuntime {
+             State::Active(Running {
+                 attempt,
+                 release: Some(release),
++                qualification,
+                 io: TaskIo {
+                     stdin: Some(input_writer),
+                     stdout: output_reader,
+@@ -513,6 +517,17 @@ impl FinalTaskRuntime {
+         })
+         .await
+     }
++    pub(crate) fn qualification_reader(&self, cid: &str) -> Result<std::fs::File> {
++        let registry = self
++            .inner
++            .state
++            .lock()
++            .map_err(|_| anyhow!("registry poisoned"))?;
++        let Some(State::Active(task)) = registry.tasks.get(cid) else {
++            bail!("inactive qualification task");
++        };
++        Ok(task.qualification.try_clone()?.into())
++    }
+     pub(crate) fn attempt(&self, cid: &str) -> Result<Arc<Attempt>> {
+         let registry = self
+             .inner
+@@ -873,6 +888,7 @@ impl FinalTaskRuntime {
+             cid.into(),
+             State::Active(Running {
+                 attempt: Arc::new(Attempt::output_fixture(cid, child)),
++                qualification: pipe().unwrap().0,
+                 release: None,
+                 starting: false,
+                 io: TaskIo {

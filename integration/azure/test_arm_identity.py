@@ -76,17 +76,44 @@ class ManagedReadback(unittest.TestCase):
     def test_power_state_waits_for_the_previous_boot_to_stop(self, opener, sleep):
         opener.return_value.open.side_effect = [
             io.BytesIO(b'{"token_type":"Bearer","access_token":"test.arm.jwt"}'),
+            io.BytesIO(b'{"vmAgent":{}}'),
             io.BytesIO(b'{"statuses":[{"code":"PowerState/stopping"}]}'),
             io.BytesIO(b'{"statuses":[{"code":"PowerState/stopped"}]}'),
         ]
         arm_identity.wait_for_stopped_vm(VM.upper(), client_id=VM_ID)
         calls = opener.return_value.open.call_args_list
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         for call in calls[1:]:
             request = call.args[0]
             self.assertEqual(urlsplit(request.full_url).path, VM + "/instanceView")
             self.assertEqual(request.get_header("Authorization"), "Bearer test.arm.jwt")
-        sleep.assert_called_once_with(2)
+        self.assertEqual(sleep.call_args_list, [unittest.mock.call(2)] * 2)
+
+    @patch("arm_identity.time.sleep")
+    @patch("arm_identity.build_opener")
+    def test_deleted_vm_ends_the_guest_only_when_the_owner_deletes_it(self, opener, sleep):
+        from urllib.error import HTTPError
+
+        def answers():
+            return [
+                io.BytesIO(b'{"token_type":"Bearer","access_token":"test.arm.jwt"}'),
+                io.BytesIO(b'{"statuses":[{"code":"PowerState/running"}]}'),
+                HTTPError(VM + "/instanceView", 404, "Not Found", {}, None),
+            ]
+        # CAA removes an AKS PodVM as soon as its Pod ends, right after Stop.
+        opener.return_value.open.side_effect = answers()
+        self.assertEqual(arm_identity.wait_for_stopped_vm(VM, client_id=VM_ID, deletion_ends_guest=True), "deleted")
+        # Compute keeps its enrolled VM: a missing VM is still an error there.
+        opener.return_value.open.side_effect = answers()
+        with self.assertRaises(HTTPError):
+            arm_identity.wait_for_stopped_vm(VM, client_id=VM_ID)
+        # Other ARM failures are never read as deletion.
+        opener.return_value.open.side_effect = [
+            io.BytesIO(b'{"token_type":"Bearer","access_token":"test.arm.jwt"}'),
+            HTTPError(VM + "/instanceView", 403, "Forbidden", {}, None),
+        ]
+        with self.assertRaises(HTTPError):
+            arm_identity.wait_for_stopped_vm(VM, client_id=VM_ID, deletion_ends_guest=True)
 
 
 if __name__ == "__main__":

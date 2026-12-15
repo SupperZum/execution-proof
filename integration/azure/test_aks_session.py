@@ -93,6 +93,10 @@ class SessionFlow(unittest.TestCase):
             if fault:
                 self.assertEqual(run(), "unproven")
                 self.assertEqual(runner.read(root / "guest-errno.json"), errno)
+                unproven = runner.read(root / "guest-unproven.json")
+                self.assertEqual((unproven["after"], unproven["appraised_at"], unproven["reported"]),
+                                 ("receipt", now, ["guest_errno"]))
+                self.assertLessEqual(unproven["receipt_sent_unix"], unproven["controller_unix"])
                 self.assertIn("container_created", [r["stage"] for r in runner.read(root / "timeline.json")])
                 delivery.assert_not_called()
             elif delivery_failure:

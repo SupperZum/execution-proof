@@ -5,7 +5,8 @@ Wants=onb17-outbox@%i.service
 After=network-online.target onb17-outbox@%i.service
 
 [Service]
-Type=exec
+Type=notify
+TimeoutStartSec=45
 User=onb17-controller
 Group=onb17-controller
 StateDirectory=onb17-controller
@@ -18,6 +19,7 @@ ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=yes
 ExecStartPre=/usr/bin/systemctl is-active --quiet onb17-outbox@%i.service
+ExecStartPre=/usr/bin/python3 -B /opt/onb17/integration/azure/aks_guard.py /etc/onb17/controller/%i.json /run/onb17-activation/%i.json
 ExecStart=/usr/bin/python3 -B /opt/onb17/integration/azure/pod_session.py /etc/onb17/controller/%i.json /var/lib/onb17-controller/%i
 Restart=on-abnormal
 RestartSec=4

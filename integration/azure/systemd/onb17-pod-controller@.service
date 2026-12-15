@@ -4,7 +4,8 @@ Wants=network-online.target onb17-pod-session@%i.service
 After=network-online.target
 
 [Service]
-Type=exec
+Type=notify
+TimeoutStartSec=45
 User=onb17-controller
 Group=onb17-controller
 StateDirectory=onb17-controller
@@ -16,6 +17,7 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 NoNewPrivileges=yes
+ExecStartPre=/usr/bin/python3 -B /opt/onb17/integration/azure/aks_guard.py /etc/onb17/controller/%i.json /run/onb17-activation/%i.json
 ExecStart=/usr/bin/python3 -B /opt/onb17/integration/azure/compute-attempt.py /etc/onb17/controller/%i.json /var/lib/onb17-controller/%i
 Restart=on-abnormal
 RestartSec=4
