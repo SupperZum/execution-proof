@@ -8,6 +8,10 @@ sources. Follow the [offline verification procedure](../integration/collector/RE
 to evaluate the pack and compare the resulting execution verdict and record
 identity with the archived verdict.
 
+For a fresh Intel TDX verifier build, use the [pinned QVL packages and
+operator workers](../integration/gcp-trusted-services/README.md#intel-tdx-build-inputs).
+Keep the relying party's original trust and challenge files for replay.
+
 ## Prepare a GKE deployment
 
 Use an x86-64 Linux operator host with Git, Python 3.11+, Google Auth,
@@ -39,6 +43,11 @@ checkout_revision cloud-api-adaptor https://github.com/qlad-secure/cloud-api-ada
 root=$PWD
 mkdir -p build/bin inputs/public
 ```
+
+Prepare the [Intel TDX build inputs](../integration/gcp-trusted-services/README.md#intel-tdx-build-inputs)
+before building KBS or any TDX worker. The QVL runtime and development
+packages both use `1.26.100.1-noble1`. Pin `libsgx-headers` separately to
+`2.29.100.1-noble1` so bindgen and QVL agree on the supplemental data layout.
 
 Obtain the deployment inputs before creating a Pod:
 

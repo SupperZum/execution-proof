@@ -9,6 +9,8 @@ TRUSTEE = EPP.parent / 'trustee-launch-dev'
 PREFIX = '/opt/onb17/trusted/lib'
 GNU = 'x86_64-unknown-linux-gnu'
 QVL_SHA384 = '90dc9d13d0e48d11521a384c24d98f5fd6f9dced97507ae6fce1d53e41b64892940de4df7b05e82c9bf014a76db283d2'
+# libsgx-headers supplies the layout bindgen uses for supplemental data.
+QVE_HEADER_SHA384 = '15e4fa73057e798b77c79ecc05b80fd646b294b7d093e4f1ea11e89c4253ffacf4efe238f958db2df07dcf812e25ec87'
 TDX_WORKERS = ('gcp-tdx-pregrant-verifier', 'gcp-tdx-hardware-verifier',
                'gcp-tdx-bootstrap-history-verifier')
 ARTIFACT_NAMES = {'gcp-authority', 'gcp-execution-proof-verifier', *TDX_WORKERS}
@@ -125,7 +127,12 @@ def main():
     qvl = args.qvl_library.resolve(strict=True)
     if not (cargo.is_file() and os.access(cargo, os.X_OK) and include.is_dir()):
         parser.error('selected Cargo executable and SGX SDK include directory are required')
-    if sha(qvl) != QVL_SHA384:
+    header = include / 'sgx_qve_header.h'
+    if not header.is_file() or sha(header) != QVE_HEADER_SHA384:
+        parser.error('expected sgx_qve_header.h from libsgx-headers 2.29.100.1-noble1')
+    lib = args.qvl_library.absolute().parent
+    libraries = (qvl, lib / 'libsgx_dcap_quoteverify.so', lib / 'libsgx_dcap_quoteverify.so.1')
+    if any(not path.is_file() or sha(path) != QVL_SHA384 for path in libraries):
         parser.error('QVL library does not match the selected software verifier profile')
     if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
         raise ValueError('external child reaper unsupported')
@@ -139,7 +146,7 @@ def main():
         'CARGO_TARGET_DIR': str(target),
         'SGX_SDK': str(sdk),
         'BINDGEN_EXTRA_CLANG_ARGS': '-I' + str(include),
-        'LIBRARY_PATH': str(args.qvl_library.absolute().parent),
+        'LIBRARY_PATH': str(lib),
         'LC_ALL': 'C',
         'TZ': 'UTC',
     }
