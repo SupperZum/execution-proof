@@ -10,7 +10,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install TPM and test dependencies
-        run: sudo apt-get update && sudo apt-get install -y libtss2-dev libssl-dev python3-cryptography
+        run: sudo apt-get update && sudo apt-get install -y libtss2-dev libssl-dev python3-venv openssh-client systemd
       - name: Check Azure and default feature sets
         run: |
           cargo test --locked -p execution-proof-handoff --features gcp-startup --lib azure_snp_startup
@@ -18,7 +18,16 @@ jobs:
           cargo check --locked -p execution-proof-issuer --no-default-features
           export CARGO_TARGET_DIR="$RUNNER_TEMP/azure-tenant-signer"
           cargo build --locked --manifest-path integration/gke/tools/prototype-signer/Cargo.toml
-          AZURE_TENANT_SIGNER="$CARGO_TARGET_DIR/debug/onb17-prototype-statement-signer" /usr/bin/python3 -B -m unittest discover -s integration/azure
+      - name: Test Azure integration with the locked SDK
+        working-directory: integration/azure
+        run: |
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/aks-identity"
+          source "$RUNNER_TEMP/aks-identity/bin/activate"
+          python -m pip install --only-binary=:all: --require-hashes -r requirements-aks-amd64.txt
+          python -m pip check
+          python -c 'from azure.identity import WorkloadIdentityCredential'
+          export AZURE_TENANT_SIGNER="$RUNNER_TEMP/azure-tenant-signer/debug/onb17-prototype-statement-signer"
+          python -B -m unittest discover
       - name: Build the measured MAA client
         run: cargo build --locked --manifest-path integration/azure/maa-helper/Cargo.toml
 
@@ -34,13 +43,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: qlad-secure/guest-components
-          ref: 7a0f671aa0eac17d81e4c027c470e5f4d55c2189
+          ref: 20a9751b2e0cf1f13f620b9ec541ed9181a856fa
           path: guest-components-prepared-dev
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: SupperZum/kata-containers
-          ref: 49cf56cc8dd251610ea8d3a0500801ec0ab8be0e
+          ref: a5ba62745b359ca7137c76a8116f4764388994f4
           path: kata-launch-dev
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -52,7 +61,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: qlad-secure/cloud-api-adaptor
-          ref: 7cc951109685edb3f8717ae83161656b4404d090
+          ref: cacd3eab8e86ffedc11024a28f1c1fd9d2830c75
           path: cloud-api-adaptor
           persist-credentials: false
       - name: Install component build dependencies
@@ -99,3 +108,17 @@ jobs:
       - name: Test lifecycle fencing and Azure PeerPod recovery
         working-directory: cloud-api-adaptor/src/cloud-api-adaptor
         run: go test -mod=readonly -race ./pkg/adaptor/cloud ./pkg/adaptor/k8sops -run 'Lifecycle|AzureSNP'
+      - name: Test the AKS reservation and readiness paths
+        run: |
+          cd cloud-api-adaptor/src/cloud-providers
+          go test -mod=readonly -race -tags=azure,azure_snp_aks ./azure ./azure/cmd/aks-ready
+          cd ../cloud-api-adaptor
+          go test -mod=readonly -race -tags=azure,azure_snp_aks ./pkg/adaptor/cloud ./pkg/adaptor/k8sops -run 'Lifecycle|AzureSNP'
+      - name: Test Pod UID forwarding and the default Kata build
+        working-directory: kata-launch-dev/src/runtime
+        run: |
+          make -B pkg/katautils/config-settings.go
+          go test -mod=readonly -run '^TestAzureAKSRemotePodUID$' ./virtcontainers
+          go test -mod=readonly -tags=azure_snp_aks -run '^TestAzureAKSRemotePodUID$' ./virtcontainers
+      - name: Build AKS node binaries from the pinned components
+        run: bash execution-proof-prototype/integration/azure/qualification/build-azure-node.sh "$PWD" "$RUNNER_TEMP/aks-binaries"
