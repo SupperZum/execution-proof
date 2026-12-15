@@ -11,7 +11,7 @@ repository.workspace = true
 
 [features]
 default = []
-azure-snp = ["dep:execution-proof-verifier", "dep:zeroize", "dep:tokio", "dep:tokio-rustls"]
+azure-snp = ["dep:execution-proof-verifier", "dep:libc", "dep:zeroize", "dep:tokio", "dep:tokio-rustls"]
 gcp = ["dep:base64", "dep:execution-proof-gcp-journal", "dep:execution-proof-verifier", "dep:kbs-types", "dep:serde_json_canonicalizer", "dep:libc", "dep:zeroize"]
 
 [dependencies]
@@ -52,4 +52,14 @@ required-features = ["azure-snp"]
 [[bin]]
 name = "azure-snp-agent-sign"
 path = "src/bin/azure-snp-agent-sign.rs"
+required-features = ["azure-snp"]
+
+[[bin]]
+name = "azure-snp-release-audit"
+path = "src/bin/azure-snp-release-audit.rs"
+required-features = ["azure-snp"]
+
+[[bin]]
+name = "azure-snp-archive-service"
+path = "src/bin/azure-snp-archive-service.rs"
 required-features = ["azure-snp"]
