@@ -150,3 +150,27 @@ class ClusterService(unittest.TestCase):
         with self.assertRaises(ValueError):
             materialize(directory, self.state / "tmpfs", {"test.crt"})
         self.assertEqual((self.state / "tmpfs/test.crt").stat().st_mode & 0o777, 0o600)
+
+class CollectorProfiles(unittest.TestCase):
+    """One collector serves stock and qualification-fault jobs; only the stock policy verifies exec."""
+
+    def prepare(self, profile, policy):
+        programs = PodPrograms.__new__(PodPrograms)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        programs.role, programs.config, programs.inputs = "collector", root, root / "inputs"
+        stock, fault = dict(hardware=dict(uki="stock")), dict(hardware=dict(uki="fault"))
+        programs.shared_policy = sha384(encode(stock)).hexdigest()
+        (root / "acceptance/job").mkdir(parents=True)
+        (root / "acceptance/job/policy.json").write_bytes(encode(dict(stock=stock, fault=fault)[policy]))
+        ticket = dict(job="job", request=dict(profile=profile))
+        approved = {"aks": stock, "fault": fault}
+        with patch.object(PodPrograms, "render"), \
+                patch("aks_compact.public_policy", side_effect=lambda inputs, folder: approved[folder]):
+            return programs.prepare(ticket, {})
+
+    def test_each_profile_needs_its_own_approved_policy(self):
+        for profile in ("stock", "fault"):
+            self.assertEqual(self.prepare(profile, profile), {"profile": self.prepare("stock", "stock")["profile"]})
+        for profile, policy in (("stock", "fault"), ("fault", "stock"), ("other", "fault")):
+            with self.assertRaisesRegex(ValueError, "different Collector policy"):
+                self.prepare(profile, policy)

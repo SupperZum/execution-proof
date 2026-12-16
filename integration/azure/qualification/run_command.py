@@ -14,7 +14,9 @@ import shlex
 
 from arm_identity import uuid_text
 
-ORDER = ("identity", "signer-keys", "authority", "pod-issuer", "controller", "signer", "kbs", "registry")
+# kbs and registry need the integration tree of a role; the controller joins the
+# registry group, so both come before it.
+ORDER = ("identity", "signer-keys", "authority", "pod-issuer", "kbs", "registry", "controller", "signer")
 PIN = re.compile(r"[0-9a-f]{96}")
 NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,62}\.(tar\.gz|py)")
 BLOB_API = "2021-08-06"

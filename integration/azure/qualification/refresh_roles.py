@@ -28,6 +28,7 @@ CONTROL = (
     "aks_compact",
     "aks_config",
     "aks_coordination",
+    "aks_fault",
     "aks_guard",
     "aks_hosts",
     "aks_identity",
@@ -71,6 +72,8 @@ CONTROL = (
     "node_evidence",
     "pod_binding",
     "pod_session",
+    "qualification/fault_export",
+    "qualification/release_log",
     "qualification/stand",
 )
 COMMON = ("azure_verifier", "collector", "deliver", "outbox", "snp_verifier", "tls_api", "verify_download")

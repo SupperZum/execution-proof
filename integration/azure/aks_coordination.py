@@ -121,6 +121,8 @@ def settings(role, directory, policy, stand, layout):
             "different archive policy",
         )
         public["archive-policy.json"] = encode(approval)
+        if (directory / "fault").is_dir():
+            public["fault-policy.json"] = encode(public_policy(directory, "fault"))
         endpoint = route("collector", PORTS["collector"], ca("archive-ca"), pair("archive-reader"))
         audit = dict(
             runtime="/opt/onb17/runtime",
@@ -131,12 +133,17 @@ def settings(role, directory, policy, stand, layout):
             ],
             server_der_sha256=registration["collector"]["der_sha256"],
         )
+        approved = stand["policy"]
+        audit["registry"] = dict(signature=approved["cosign"], objects=sorted(approved["registry_objects"]))
         for key, path in (
             ("policy", "archive-policy.json"),
             ("public_key", "collector.pem"),
             ("routes", "routes.json"),
             ("endpoint", endpoint.split("/")[-1]),
+            ("fault_policy", "fault-policy.json"),
         ):
+            if path not in public:
+                continue
             audit[key] = MOUNT + "/" + path
             audit[key + "_sha384"] = sha384(public[path]).hexdigest()
         cert, key = pair("server")

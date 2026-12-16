@@ -7,7 +7,7 @@ import time
 
 from aks_guard import observed
 from aks_lifecycle import allocation
-from aks_scheduler import check, guest_scope, policy_check, verify_ticket
+from aks_scheduler import check, guest_scope, policy_check, profiles, verify_ticket
 from qualification.stand import load, read
 
 ROLE_CERTS = {
@@ -17,10 +17,11 @@ ROLE_CERTS = {
     "verifier": {"verifier", "verifier-authority", "verifier-issuer", "verifier-registrar"},
     "collector": {"collector"},
 }
+# Measured guest inputs per approved image profile, in the renderer's folder names.
+FOLDERS = {"stock": "aks", "fault": "fault"}
+GUEST = ("config.json", "snp-role.json", "boot-reference.json")
 PUBLIC = (
-    "aks/config.json",
-    "aks/snp-role.json",
-    "aks/boot-reference.json",
+    *("aks/" + name for name in GUEST),
     "preparation.json",
     "tenant-intent.json",
     "template/capsule.json",
@@ -35,9 +36,14 @@ PUBLIC = (
 )
 
 
+def public_names(directory):
+    """Public inputs a role receives: the fault profile's guest inputs only where it is approved."""
+    return PUBLIC + (tuple("fault/" + name for name in GUEST) if (directory / "fault").exists() else ())
+
+
 def public_pins(directory):
     # Only immutable public inputs. Key files never enter a receipt.
-    return {name: sha384((directory / name).read_bytes()).hexdigest() for name in PUBLIC}
+    return {name: sha384((directory / name).read_bytes()).hexdigest() for name in public_names(directory)}
 
 
 def enrollment(args):
@@ -49,14 +55,14 @@ def enrollment(args):
     policy_check(scheduler, settings["scheduler_sha384"])
     check(
         stand["jobs"] == ["accept-autonomy"]
-        and set(approved["profiles"]) == {"stock"}
+        and set(approved["profiles"]) == profiles(scheduler["gallery"]) == set(dep["gallery"])
+        and all(scheduler["gallery"][k] == dep["gallery"][k] for k in approved["profiles"])
         and settings["inputs"] == public_pins(args.inputs)
         and scheduler["packages"] == dep["packages"]
         and scheduler["node"] == dep["node"]
         and scheduler["cluster_id"].lower() == dep["cluster"].lower()
         and scheduler["scope"].lower() == dep["scope"].lower()
         and guest_scope(scheduler) == dep.get("guest_scope", dep["scope"])
-        and scheduler["gallery"]["stock"] == dep["gallery"]["stock"]
         and scheduler["gallery"]["image"] == dep["loginServer"] + "/" + approved["images"]["aks-caa"]
         and scheduler["gallery"]["region"] == dep["region"]
         and scheduler["gallery"]["client"] == dep["caa_client"]
@@ -113,7 +119,7 @@ def enrollment(args):
         vm_resource_group=guest_scope(scheduler).split("/")[-1],
         profile="aks",
         scenario="stock",
-        approved_gallery={"aks": dep["gallery"]["stock"]},
+        approved_gallery={FOLDERS[k]: v for k, v in dep["gallery"].items()},
         gallery=dep["gallery"]["stock"],
         addresses=dep["addresses"],
         clients=dep["clients"],
@@ -142,6 +148,8 @@ def enrollment(args):
     ticket, arm = msg["ticket"], msg["arm"]
     verify_ticket(scheduler, ticket, int(now))
     r = ticket["request"]
+    # The signed policy bound this Pod name to its scenario and image profile.
+    common.update(profile=FOLDERS[r["profile"]], scenario=r["scenario"], gallery=dep["gallery"][r["profile"]])
     observed(arm, now)
     allocation(guest_scope(scheduler), r["name"], r["uid"], arm["sandbox"], arm)
     address = IPv4Address(arm["private_ip"])

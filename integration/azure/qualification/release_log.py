@@ -88,3 +88,22 @@ def public_rows(raw):
     if not rows or rows[0]["kind"] != "kbs" or len(rows) > 2048:
         raise ValueError("incomplete release log")
     return rows
+
+
+def attempt_rows(raw, authorization_sha384):
+    """Select one attempt from a relay log shared by sequential attempts.
+
+    The attempt starts at the KBS row for its signed authorization and ends before the
+    next KBS row. Rows of other attempts are never exported or interpreted."""
+    rows = [json.loads(line, object_pairs_hook=unique) for line in raw.splitlines()]
+    starts = [
+        index
+        for index, row in enumerate(rows)
+        if row.get("kind") == "kbs" and row.get("authorization_sha384") == authorization_sha384
+    ]
+    if len(starts) != 1:
+        raise ValueError("attempt absent or repeated in the release log")
+    first = starts[0]
+    last = next((i for i in range(first + 1, len(rows)) if rows[i].get("kind") == "kbs"), len(rows))
+    wire = b"\n".join(json.dumps(row, separators=(",", ":")).encode() for row in rows[first:last])
+    return public_rows(wire)

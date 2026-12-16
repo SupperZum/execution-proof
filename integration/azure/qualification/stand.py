@@ -51,6 +51,9 @@ def check(stand, now):
     if "accept-a-retry" in stand["jobs"]:
         require(stand["jobs"] == ["accept-a","accept-a-retry"] and set(policy["profiles"]) == {"stock"},
                 "retry requires a dedicated stock deployment")
+    faults = stand.get("autonomous", {}).get("scenarios", [])
+    require(faults == sorted(set(faults)) and set(faults) <= {"kbs-denial", "post-pull-eperm"}
+            and ("post-pull-eperm" not in faults or "fault" in policy["profiles"]), "fault scenarios")
     require(set(stand["jobs"]) <= set(JOBS) and stand["jobs"] and
             ("accept-eperm" not in stand["jobs"] or "fault" in policy["profiles"]), "job authorization")
     require(set(deployment["packages"])==ROLES and all(re.fullmatch(r"[0-9a-f]{96}",value)
@@ -169,8 +172,9 @@ def verify_render(args, cfg, keys):
             "renderer differs from approved stand")
     if not args.collector_preflight:
         if getattr(args, "role", None):
-            require(stand["jobs"] == ["accept-autonomy"] and cfg["scenario"] == "stock"
-                    and "autonomous" in stand and re.fullmatch("aks-[a-f0-9]{28}",job), "foreign reservation")
+            require(stand["jobs"] == ["accept-autonomy"] and "autonomous" in stand
+                    and cfg["scenario"] in ("stock", *stand["autonomous"].get("scenarios", ()))
+                    and re.fullmatch("aks-[a-f0-9]{28}",job), "foreign reservation")
         else:
             require(job in stand["jobs"] and JOBS[job]==(selection["name"],cfg["scenario"]), "foreign job")
         require(cfg["node_identity"]==dep["node"] and cfg["worker_sha384"]==policy["worker"]

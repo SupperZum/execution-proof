@@ -167,7 +167,7 @@ class Observer:
         vm = normalize_vm(
             {**data, "id": doc["id"], "location": doc["location"]},
             rid.lower(),
-            pins["stock"].lower(),
+            pins[p["profile"]].lower(),
             pins["region"].lower(),
             pins["sku"].lower(),
         )["vm"]

@@ -80,17 +80,23 @@ def node_inputs(plan, actual, tls, roles):
         "incomplete node placement or trust",
     )
     registry = plan["loginServer"] + "/"
-    assignment = actual["gallery_assignment"]
-    definition = plan["gallery"]["stock"].rsplit("/", 2)[0].lower()
-    prefix = definition + "/providers/microsoft.authorization/roleassignments/"
-    check(
-        assignment["id"].lower().startswith(prefix)
-        and uuid_text(assignment["id"][len(prefix) :])
-        and assignment["scope"].lower() == definition
-        and assignment["principal"].lower() == ident["object"]
-        and assignment["role"].lower().rsplit("/", 1)[-1] == GALLERY_READER,
-        "unverified Gallery grant",
-    )
+    approved = set(plan["gallery"])
+    check(approved in ({"stock"}, {"stock", "fault"}), "unapproved PodVM image profiles")
+    assignments = {}
+    for profile in sorted(approved):
+        # Each profile is a separate image definition with its own Reader grant.
+        assignment = actual["gallery_assignment" if profile == "stock" else profile + "_gallery_assignment"]
+        definition = plan["gallery"][profile].rsplit("/", 2)[0].lower()
+        prefix = definition + "/providers/microsoft.authorization/roleassignments/"
+        check(
+            assignment["id"].lower().startswith(prefix)
+            and uuid_text(assignment["id"][len(prefix) :])
+            and assignment["scope"].lower() == definition
+            and assignment["principal"].lower() == ident["object"]
+            and assignment["role"].lower().rsplit("/", 1)[-1] == GALLERY_READER,
+            "unverified Gallery grant",
+        )
+        assignments[profile] = dict(id=assignment["id"], principal=ident["object"], role=GALLERY_READER)
     pins = dict(
         client=ident["client"],
         object=ident["object"],
@@ -101,8 +107,8 @@ def node_inputs(plan, actual, tls, roles):
         namespace=ident["namespace"],
         region=plan["region"],
         active_profile="stock",
-        stock=plan["gallery"]["stock"],
-        assignments=dict(stock=dict(id=assignment["id"], principal=ident["object"], role=GALLERY_READER)),
+        **{profile: plan["gallery"][profile] for profile in approved},
+        assignments=assignments,
         outside=plan["outside"],
         image=registry + plan["images"]["aks-caa"],
         sku="Standard_DC2as_v5",
@@ -212,10 +218,8 @@ def scheduler(plan, actual, tls, roles):
         "wrong RuntimeClass or namespace",
     )
     caa = objects["caa"]
-    grant = dict(
-        node["gallery"], caa_pod=caa["metadata"]["name"], daemonset_uid=uuid_text(objects["daemonset_uid"])
-    )
-    caa_incarnation(caa, grant, node["node"]["name"])
+    grant = dict(node["gallery"], daemonset_uid=uuid_text(objects["daemonset_uid"]))
+    caa_incarnation(caa, grant, node["node"]["name"], grant["active_profile"])
     slots = {}
     templates = {}
     for name in node["names"]:
@@ -265,6 +269,9 @@ def scheduler(plan, actual, tls, roles):
         controller=pins,
         kubernetes_clients=msi,
     )
+    if "scenarios" in plan:
+        # Fault scenarios are bound to approved Pod names, never chosen by a Pod.
+        policy["scenarios"] = {name: plan["scenarios"][name] for name in node["names"]}
     policy_check(policy, checksum(policy))
     return policy
 
@@ -364,7 +371,11 @@ def enroll(directory, plan, actual, tls):
     keys = read(directory / "signer-keys.json")
     signer = signing(plan, tls, roles, keys)
     approved = dict(
-        profiles=dict(stock=read(directory / "aks/boot-reference.json")),
+        profiles={
+            profile: read(directory / folder / "boot-reference.json")
+            for profile, folder in (("stock", "aks"), ("fault", "fault"))
+            if profile in plan["gallery"]
+        },
         config_sha256=plan["config_sha256"],
         keys=keys,
         tls=tls["roles"],
@@ -418,6 +429,9 @@ def enroll(directory, plan, actual, tls):
             workloads={k: workload(plan, roles[k]) for k in COMPACT},
         ),
     )
+    faults = sorted(set(policy.get("scenarios", {}).values()) - {"stock"})
+    if faults:
+        stand["autonomous"]["scenarios"] = faults
     validate(stand, now)
     pin = checksum(stand)
     put(directory, "stand.json", encode(stand))

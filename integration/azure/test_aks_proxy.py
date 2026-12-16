@@ -101,15 +101,31 @@ class Proxy(unittest.TestCase):
 
         app, signature = (get("manifests", v) for v in (b"app", b"signature"))
         body, config, layer = (get("blobs", v) for v in (b"payload", b"config", b"layer"))
+        # Like image-rs, never fetch the empty config of the Cosign signature manifest.
+        empty = sha256(b"{}").hexdigest()
         pins = dict(
             manifest_sha256=app,
             signature_artifact_sha256=signature,
-            signature_payload_sha256=body,
             scope=dict(config_sha256=config),
-            blobs=[layer, config],
+            registry_objects=[app, signature, body, empty, layer, config],
         )
         log = self.log.read_bytes()
-        isolated_log(public_rows(log), self.permit, delivery, pins)
+        rows = public_rows(log)
+        isolated_log(rows, self.permit, delivery, pins)
+        # Fetching that empty config is fine too.
+        isolated_log(rows + [dict(kind="registry", namespace="blobs", sha256=empty)], self.permit, delivery, pins)
+        # Every other pinned object is still required, and nothing foreign is allowed.
+        for missing in (app, signature, body, layer, config):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "incomplete OCI pull"):
+                isolated_log([r for r in rows if r.get("sha256") != missing], self.permit, delivery, pins)
+        foreign = dict(kind="registry", namespace="blobs", sha256=sha256(b"other").hexdigest())
+        with self.assertRaisesRegex(ValueError, "incomplete OCI pull"):
+            isolated_log(rows + [foreign], self.permit, delivery, pins)
+        # The empty blob never stands in for the image config or a layer.
+        for pinned in (dict(pins, scope=dict(config_sha256=empty)),
+                       dict(pins, registry_objects=[app, signature, body, empty, config])):
+            with self.assertRaisesRegex(ValueError, "missing signature, config or encrypted layer"):
+                isolated_log(rows, self.permit, delivery, pinned)
         self.assertEqual(self.requested, [(KEY_RELEASE, self.body)])
         for value in (b"synthetic guest", ciphertext, ciphertext.hex().encode(), self.body, self.payload):
             self.assertNotIn(value, log)

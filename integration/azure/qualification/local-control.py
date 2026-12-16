@@ -144,7 +144,7 @@ def bootstrap(inputs):
         "-n",
         "system",
         "pod",
-        "caa",
+        caa["metadata"]["name"],
         "--subresource=status",
         "--type=merge",
         "-p",

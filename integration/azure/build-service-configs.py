@@ -346,7 +346,7 @@ bare(controller, controller, {
     **({"qualification_exec_errno": True} if profile == "fault" else {}),
     **({"expected_rejection": ["kbs_key_release"]} if scenario == "kbs-denial" else {}),
     "pod": {**pod(controller, "controller-node"), "initial_observation": cfg["initial_observation"],
-             "tenant_issuer_tls": issuer_tls, "echo_probe": scenario == "stock"},
+             "tenant_issuer_tls": issuer_tls, "echo_probe": scenario == "stock", "scenario": scenario},
     "authority_tls": endpoint(controller, "controller-authority", "authority"),
     "socket_dir": f"/run/onb17-pod-session-{job}", "work": "/etc/onb17/acceptance/relay",
     "archive": archive, "rpc": "/opt/onb17/bin/kata-azure-compute-rpc",

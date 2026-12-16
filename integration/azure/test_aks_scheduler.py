@@ -42,7 +42,6 @@ def fixture(now):
         image="fixture.azurecr.io/team/caa@sha256:" + "2" * 64,
         region="eastus",
         sku="Standard_DC2as_v5",
-        caa_pod="caa",
         namespace="system",
         daemonset="adaptor",
         daemonset_uid=uid(),
@@ -121,7 +120,7 @@ def caa_pod(pins, name):
     return dict(
         apiVersion="v1",
         kind="Pod",
-        metadata=dict(namespace=pins["namespace"], name=pins["caa_pod"], ownerReferences=[owner]),
+        metadata=dict(namespace=pins["namespace"], name=pins["daemonset"] + "-x7k2p", ownerReferences=[owner]),
         spec=dict(nodeName=name, containers=[container]),
         status=dict(containerStatuses=[status]),
     )
@@ -264,15 +263,23 @@ class Api:
                 handler="kata-remote",
                 scheduling=dict(nodeSelector=policy["spec"]["nodeSelector"]),
             ),
-            "/api/v1/namespaces/system/pods/caa": caa,
             base(policy) + "/configmaps/alloc-app": slot,
             base(policy) + "/pods/app": pod,
         }
         self.pod, self.slot, self.caa = pod, slot, caa
+        self.caa_pods = lambda: [self.caa]
         self.writes, self.disconnect = [], set()
         self.before_patch = set()
 
-    def request(self, path, patch=None):
+    def request(self, path, patch=None, query=None):
+        if path == "/api/v1/namespaces/system/pods":
+            pins = self.caa["metadata"]["ownerReferences"][0]
+            assert query == {
+                "labelSelector": "app.kubernetes.io/name=" + pins["name"],
+                "fieldSelector": "spec.nodeName=worker",
+                "limit": 4,
+            }
+            return dict(metadata={}, items=[deepcopy(pod) for pod in self.caa_pods()])
         row = self.rows[path]
         if patch:
             if path in self.before_patch:

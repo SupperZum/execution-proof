@@ -11,11 +11,12 @@ import subprocess
 import threading
 import time
 
-from aks_config import ROLE_CERTS, public_pins
+from aks_config import FOLDERS, ROLE_CERTS, public_pins
 from aks_programs import Programs, immutable
 from aks_queue import checksum, encode
 from aks_receipts import ReceiptSigner
 from aks_scheduler import check
+from aks_trust import public_policy
 from arm_identity import uuid_text
 from caa_binding import PRIVATE_V4
 from qualification.stand import check as approved_stand, verify_tls
@@ -237,7 +238,14 @@ class PodPrograms(Programs):
         job = ticket["job"]
         if self.role == "collector":
             raw = (self.config / "acceptance" / job / "policy.json").read_bytes()
-            check(self.shared_policy == sha384(raw).hexdigest(), "different Collector policy")
+            profile = ticket["request"]["profile"]
+            if profile == "stock":
+                same = self.shared_policy == sha384(raw).hexdigest()
+            else:
+                # A qualification fault stops before exec, so it never delivers a pack. The
+                # listener keeps verifying with the stock policy only and rejects any fault image.
+                same = profile in FOLDERS and json.loads(raw) == public_policy(self.inputs, FOLDERS[profile])
+            check(same, "different Collector policy")
             return {"profile": self.shared_policy}
         # Only public, renderer-produced records. Never serialize the TLS directory.
         public = {key: (self.config / key).read_text() for key in self.public_files(job)}

@@ -107,6 +107,12 @@ class Deployment(unittest.TestCase):
                     path = cfg["audit"][key].split("/")[-1]
                     self.assertEqual(sha384(data[path]).hexdigest(), cfg["audit"][key + "_sha384"])
                 self.assertNotIn("vm", json.loads(data["archive-policy.json"])["hardware"])
+                stand = json.loads((self.root / "stand.json").read_bytes())["policy"]
+                self.assertEqual(
+                    cfg["audit"]["registry"],
+                    dict(signature=stand["cosign"], objects=sorted(stand["registry_objects"])),
+                )
+                self.assertNotIn("fault_policy", cfg["audit"])
             else:
                 self.assertEqual("--state" in container["args"], role == "worker")
                 self.assertEqual(
@@ -131,6 +137,26 @@ class Deployment(unittest.TestCase):
                 coord["images"]["worker"] = "foreign.azurecr.io/work@sha256:" + "3" * 64
             with self.assertRaises(ValueError):
                 build(self.root, bad, checksum(dict(stand_sha384=pin, layout=bad)))
+
+    def test_auditor_receives_the_fault_profile_only_when_approved(self):
+        from aks_config import GUEST
+
+        (self.root / "fault").mkdir(mode=0o700)
+        for name in GUEST:
+            raw = json.loads((self.root / "aks" / name).read_bytes())
+            if name == "boot-reference.json":
+                raw["uki_pe_sha256"] = "6" * 64
+            (self.root / "fault" / name).write_bytes(json.dumps(raw).encode())
+        from aks_coordination import settings
+
+        layout, _, _ = complete(self.root, self.policy)
+        stand = json.loads((self.root / "stand.json").read_bytes())
+        data = settings("auditor", self.root, self.policy, stand, layout)[2]
+        audit = json.loads(data["options.json"])["audit"]
+        self.assertEqual(sha384(data["fault-policy.json"]).hexdigest(), audit["fault_policy_sha384"])
+        fault = json.loads(data["fault-policy.json"])
+        self.assertEqual(fault["hardware"]["uki_pe_sha256"], "6" * 64)
+        self.assertNotEqual(fault["hardware"], json.loads(data["archive-policy.json"])["hardware"])
 
     def test_collector_first_then_shared_service_pool(self):
         for roles in (("collector",), ("collector", "verifier")):

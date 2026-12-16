@@ -10,7 +10,7 @@ import re
 import time
 
 from aks_access import controls
-from aks_config import PUBLIC, ROLE_CERTS, public_pins
+from aks_config import ROLE_CERTS, public_names, public_pins
 from aks_node import field
 from aks_queue import checksum, encode
 from aks_scheduler import IMAGE, LABEL, check, policy_check
@@ -268,7 +268,7 @@ def role_inputs(role, directory, raw, policy, stand, layout):
     )
     if "replay_image" in layout:
         opts["replay_sha384"] = stand["policy"]["runtime_manifest_sha384"]
-    public = {p: (directory / p).read_bytes() for p in PUBLIC}
+    public = {p: (directory / p).read_bytes() for p in public_names(directory)}
     public.update({"stand.json": raw, "scheduler-policy.json": encode(policy)})
     if role == "verifier":
         opts["tls"]["auditor_der_sha256"] = digest_syntax(layout["auditor_der_sha256"], 64)

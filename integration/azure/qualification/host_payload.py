@@ -15,7 +15,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent)]
 
 from role_oci import SITE, add, approved, install, unpack
 from aks_hosts import PYTHON, ROOT, plan
-from aks_config import PUBLIC
+from aks_config import public_names
 from aks_queue import checksum, encode
 from aks_scheduler import check
 
@@ -72,7 +72,7 @@ def public(candidate, pin, role, wheels, *, bridge=None):
 def material(profile, directory, pki, management, api_ca=None):
     """Private mounts and controller-specific bridge input only. No operator identity."""
     role = profile["role"]
-    public = {k: read(directory / k) for k in (*PUBLIC, "stand.json", "scheduler-policy.json")}
+    public = {k: read(directory / k) for k in (*public_names(directory), "stand.json", "scheduler-policy.json")}
     prefix = ROOT.lstrip("/") + "/"
     files = {}
     for name, body in public.items():

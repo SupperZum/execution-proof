@@ -20,6 +20,8 @@ IMAGE = re.compile(r"[a-z0-9][a-z0-9.-]*\.azurecr\.io/[a-z0-9/_.-]+@sha256:[a-f0
 GROUP = re.compile(r"/subscriptions/([a-f0-9-]{36})/resourcegroups/[a-z0-9_.()-]{1,90}")
 TRANSIENT = (ApiError, HTTPException, OSError, sqlite3.Error)
 INVALID = (ValueError, KeyError, TypeError, AttributeError, IndexError)
+# Each qualification scenario runs on one approved PodVM image profile.
+SCENARIOS = {"stock": "stock", "kbs-denial": "stock", "post-pull-eperm": "fault"}
 
 
 def check(value, message):
@@ -48,6 +50,27 @@ def guest_scope(policy):
     return scope
 
 
+def profiles(gallery):
+    """Approved PodVM image profiles, each with its own Gallery version and grant."""
+    names = set(gallery["assignments"])
+    check(
+        names in ({"stock"}, {"stock", "fault"})
+        and all(name in gallery for name in names)
+        and ("fault" in gallery) == ("fault" in names)
+        and gallery["active_profile"] in names
+        and len({gallery[name].lower() for name in names}) == len(names),
+        "unapproved PodVM image profiles",
+    )
+    return names
+
+
+def scenario(policy, name):
+    """The signed deployment policy, never the Pod, selects the scenario of a Pod name."""
+    check(name in policy["names"], "unapproved Pod name")
+    chosen = policy.get("scenarios", {}).get(name, "stock")
+    return chosen, SCENARIOS[chosen]
+
+
 def policy_check(policy, pin):
     check(checksum(policy) == pin and policy["version"] == 1, "deployment policy pin")
     group = GROUP.fullmatch(policy["scope"].lower())
@@ -72,6 +95,16 @@ def policy_check(policy, pin):
         and all(LABEL.fullmatch(name) and len(name) <= 49 for name in names),
         "approved Pod names",
     )
+    if "scenarios" in policy:
+        approved = policy["scenarios"]
+        check(
+            set(approved) == set(names)
+            and all(approved[name] in SCENARIOS for name in names)
+            and {SCENARIOS[approved[name]] for name in names} <= profiles(policy["gallery"]),
+            "unapproved Pod scenario",
+        )
+    else:
+        profiles(policy["gallery"])
     check(
         set(policy["slot_uids"]) == set(names)
         and len({uuid_text(v) for v in policy["slot_uids"].values()}) == len(names),
@@ -149,8 +182,11 @@ def base(policy):
 def reservation(policy, name, uid, created):
     check(name in policy["names"] and uuid_text(uid) == uid and type(created) is int, "Pod identity")
     (container,) = policy["spec"]["containers"]
+    chosen, profile = scenario(policy, name)
     return dict(
         deployment=checksum(policy),
+        scenario=chosen,
+        profile=profile,
         cluster_id=policy["cluster_id"],
         namespace=policy["namespace"],
         name=name,

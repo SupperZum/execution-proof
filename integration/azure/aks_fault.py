@@ -20,6 +20,11 @@ SCENARIOS = {
 }
 
 
+# sha256 of "{}": the empty config of a Cosign signature manifest. image-rs only
+# reads the signature payload layer, so it never asks the registry for this blob.
+EMPTY_CONFIG = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+
+
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
@@ -47,22 +52,27 @@ def isolated_log(rows, permit, delivery, pins):
         == encode(dict(expected, status=200, response_bytes=size, receipt_sha384=digest(encode(delivery)))),
         "KBS response does not match signed delivery",
     )
+    # The signed stand pins the whole registry closure: the image manifest, the
+    # Cosign artifact, and every blob either of them references.
     manifest = digest_syntax(pins["manifest_sha256"], 64)
     signature = digest_syntax(pins["signature_artifact_sha256"], 64)
-    payload = digest_syntax(pins["signature_payload_sha256"], 64)
-    blobs = {digest_syntax(value, 64) for value in pins["blobs"]}
+    closure = {digest_syntax(value, 64) for value in pins["registry_objects"]}
+    blobs = closure - {manifest, signature}
     require(
-        pins["scope"]["config_sha256"] in blobs
-        and len(pins["blobs"]) == len(blobs) >= 2
-        and len(blobs | {signature, payload, manifest}) == len(blobs) + 3,
+        len(pins["registry_objects"]) == len(closure)
+        and {manifest, signature} <= closure
+        and pins["scope"]["config_sha256"] in blobs - {EMPTY_CONFIG}
+        and len(blobs - {EMPTY_CONFIG}) >= 3,
         "missing signature, config or encrypted layer",
     )
-    expected_gets = {("manifests", manifest), ("manifests", signature)}
-    expected_gets.update(("blobs", value) for value in blobs | {payload})
+    pinned = {("manifests", manifest), ("manifests", signature)}
+    pinned.update(("blobs", value) for value in blobs)
+    # Every pinned object except the empty config must be fetched, and nothing else.
+    required = pinned - {("blobs", EMPTY_CONFIG)}
     require(
         rows[0] == kbs
         and all(set(row) == {"kind", "namespace", "sha256"} and row["kind"] == "registry" for row in rows[1:])
-        and {(row["namespace"], row["sha256"]) for row in rows[1:]} == expected_gets,
+        and required <= {(row["namespace"], row["sha256"]) for row in rows[1:]} <= pinned,
         "different or incomplete OCI pull",
     )
 
@@ -158,27 +168,33 @@ def check_observations(docs, rows, pins, trust):
     return mode
 
 
+def observe(case, pins, snap=None):
+    """Check the exported objects against independent pins. No signature is verified here."""
+    _, extra = SCENARIOS[pins["scenario"]]
+    selected = {name + ".json" for name in COMMON + extra} | {"service.jsonl"}
+    require({p.name for p in case.iterdir()} == set(pins["objects"]) == selected, "fault inventory")
+    docs = {}
+    for name in selected:
+        src = case / name
+        require(stat.S_ISREG(src.lstat().st_mode), "unexpected fault input type")
+        raw = bounded(src, 4 << 20)
+        require(digest(raw) == pins["objects"][name], "changed observation")
+        if name == "service.jsonl":
+            rows = [json.loads(row) for row in raw.splitlines()]
+        else:
+            docs[src.stem] = json.loads(raw)
+            if snap is not None:
+                (snap / name).write_bytes(raw)
+    return check_observations(docs, rows, pins, pins["trust"])
+
+
 def audit(case, trusted, expected, runtime, manifest, binary):
     raw = bounded(trusted, 2 << 20)
     require(digest(raw) == expected, "different auditor context")
     pins = json.loads(raw)
-    _, extra = SCENARIOS[pins["scenario"]]
-    selected = {name + ".json" for name in COMMON + extra} | {"service.jsonl"}
-    require({p.name for p in case.iterdir()} == set(pins["objects"]) == selected, "fault inventory")
     with TemporaryDirectory() as temp:
         snap = Path(temp)
-        docs = {}
-        for name in selected:
-            src = case / name
-            require(stat.S_ISREG(src.lstat().st_mode), "unexpected fault input type")
-            raw = bounded(src, 4 << 20)
-            require(digest(raw) == pins["objects"][name], "changed observation")
-            if name == "service.jsonl":
-                rows = [json.loads(row) for row in raw.splitlines()]
-            else:
-                docs[src.stem] = json.loads(raw)
-                (snap / name).write_bytes(raw)
-        mode = check_observations(docs, rows, pins, pins["trust"])
+        mode = observe(case, pins, snap)
         proof = replay_release(mode, snap, pins["trust"], runtime, manifest, binary, pins)
     return dict(
         status="PASS",

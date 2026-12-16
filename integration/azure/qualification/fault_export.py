@@ -8,11 +8,11 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from aks_fault import COMMON, SCENARIOS, bounded, digest, encode, require
-from qualification.release_log import public_rows, unique
+from qualification.release_log import attempt_rows, canonical_digest, unique
 
 
-def collect(attempt, log, scenario, destination):
-    """Return inventory only. The auditor independently supplies all policy and identity pins."""
+def objects(attempt, log, scenario):
+    """Public projection only. The auditor independently supplies all policy and identity pins."""
     _, extra = SCENARIOS[scenario]
     files = set(COMMON + extra) - {"launch"}
     positive = {"pack", "verdict", "archive-ack", "liveness", "export", "event", "record"}
@@ -21,7 +21,8 @@ def collect(attempt, log, scenario, destination):
         possible.add("admission")
     require(not {p.stem for p in attempt.iterdir()}.intersection(possible - files), "mixed outcomes")
     require(not log.is_symlink() and stat.S_ISREG(log.stat().st_mode), "service log")
-    records = public_rows(bounded(log, 4 << 20))
+    permit = json.loads(bounded(attempt / "key-release.json", 4 << 20), object_pairs_hook=unique)
+    records = attempt_rows(bounded(log, 4 << 20), canonical_digest(permit["authorization"]))
     obj = {"service.jsonl": b"".join(encode(row) + b"\n" for row in records)}
     for name in files | {"capsule"}:
         path = attempt / (name + ".json")
@@ -40,6 +41,12 @@ def collect(attempt, log, scenario, destination):
             )
             name = "launch"
         obj[name + ".json"] = raw
+    return obj
+
+
+def collect(attempt, log, scenario, destination):
+    """Return inventory only."""
+    obj = objects(attempt, log, scenario)
     destination.mkdir(mode=0o700)
     for name, raw in obj.items():
         (destination / name).write_bytes(raw)

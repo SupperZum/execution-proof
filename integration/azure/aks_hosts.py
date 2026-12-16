@@ -94,8 +94,11 @@ RestartSec=5s
 """
     activation = ""
     if role == "controller":
+        # The controller reads the registry relay log (public digests only) to
+        # export a qualification fault. It cannot write it.
         activation = (
             "RuntimeDirectory=onb17-activation\nRuntimeDirectoryMode=0700\nRuntimeDirectoryPreserve=restart\n"
+            "SupplementaryGroups=onb17-registry\n"
         )
     commands[supervisor(role)] = f"""[Unit]
 Description=Azure AKS {role} launch service
@@ -389,9 +392,20 @@ WantedBy=multi-user.target
     }
 
 
-def kbs_units(config_pin):
-    """Pinned KBS on loopback. The registry relay is its only network peer."""
+def kbs_units(config_pin, control_pin=None):
+    """Pinned KBS on loopback. The registry relay is its only network peer.
+
+    With control_pin, the deployment also pins the denial control configuration.
+    The selection file only chooses between the two pinned configurations."""
     digest_syntax(config_pin, 96)
+    control = ""
+    if control_pin is not None:
+        digest_syntax(control_pin, 96)
+        check(control_pin != config_pin, "KBS control equals stock")
+        control = (
+            f" --control {KBS_CONFIG}/kbs-control.json --control-sha384 {control_pin}"
+            f" --selection {KBS_CONFIG}/selected"
+        )
     unit = f"""[Unit]
 Description=Azure SNP key release service
 Requires=onb17-kbs-key.service
@@ -407,7 +421,7 @@ StateDirectoryMode=0700
 {HARDENED}RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 Environment=LD_LIBRARY_PATH={KBS_HOME}/lib
 ExecStartPre={PYTHON} -EB {AZURE}/aks_kbs.py prepare {KBS_STATE} {KBS_CONFIG}/kbs.json
-ExecStart={PYTHON} -EB {AZURE}/aks_kbs.py serve {KBS_HOME}/server {KBS_CONFIG}/kbs.json {KBS_CONFIG}/private-options.json --sha384 {config_pin}
+ExecStart={PYTHON} -EB {AZURE}/aks_kbs.py serve {KBS_HOME}/server {KBS_CONFIG}/kbs.json {KBS_CONFIG}/private-options.json --sha384 {config_pin}{control}
 Restart=on-failure
 RestartSec=5s
 
@@ -418,7 +432,9 @@ WantedBy=multi-user.target
 
 
 def registry_units(listen):
-    """Encrypted image origin and KBS origin on the controller address, as measured."""
+    """Encrypted image origin and KBS origin on the controller address, as measured.
+
+    The log holds digests only and is readable by the registry group."""
     private(listen)
     unit = f"""[Unit]
 Description=Azure SNP encrypted image registry and key release relay
@@ -430,8 +446,9 @@ Type=exec
 User=onb17-registry
 Group=onb17-registry
 StateDirectory=onb17-registry
-StateDirectoryMode=0700
-{HARDENED}RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StateDirectoryMode=0750
+{HARDENED}UMask=0027
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ExecStart={PYTHON} -EB {AZURE}/aks_registry.py {REGISTRY_CONFIG} /var/lib/onb17-registry/service.jsonl --listen {listen}
 Restart=on-failure
 RestartSec=5s

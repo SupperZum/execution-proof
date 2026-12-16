@@ -7,12 +7,13 @@ import re
 from tempfile import TemporaryDirectory
 
 from aks_audit import audit
+from aks_fault import observe
 from aks_lifecycle import instant, retired
 from aks_programs import immutable
 from aks_queue import checksum, encode
 from aks_reader import LIMITS, download
 from aks_release import runtime_pins
-from aks_scheduler import check
+from aks_scheduler import check, guest_scope
 from aks_services import Services
 from caa_binding import digest_syntax
 from collector import TRUST_LIMIT, bounded, digest
@@ -46,6 +47,13 @@ class Capture:
         )
         self.approved("routes", 64 << 10)
         self.reader = Services(options["routes"], reader=True)
+        # Qualification faults: the approved fault profile and the signed registry closure.
+        self.profiles = {"stock": self.policy}
+        if "fault_policy" in options:
+            self.profiles["fault"] = self.approved("fault_policy", TRUST_LIMIT)
+            fault = json.loads(self.profiles["fault"])
+            check(fault["profile_sha384"] == base["profile_sha384"], "unapproved fault profile")
+        self.registry = options.get("registry")
 
     def check_live(self):
         if self.options.get("sidecar"):
@@ -87,6 +95,9 @@ class Capture:
         marker = directory / "audit.json"
         if marker.exists():
             result = json.loads(bounded(marker, 128 << 10))
+            if result.get("status") == "FAULT":
+                check(result == self.fault_review(directory, saved, retirement, identity), "changed fault audit")
+                return result
             if result.get("status") == "NOT PROVEN":
                 check(result == self.incomplete(identity, result["state"]), "changed incomplete outcome")
                 return result
@@ -97,12 +108,17 @@ class Capture:
         controller = self.reader.call("read-controller", ticket)
         if controller is None:
             return None
-        if controller["state"] != "complete":
+        if controller["state"] == "fault":
+            result = self.fault(directory, saved, retirement, identity, controller)
+            if result is None:
+                return None
+        elif controller["state"] != "complete":
             result = self.incomplete(identity, controller["state"])
         else:
             issuer = self.reader.call("read-pod-issuer", ticket)
             challenge = self.reader.call("read-verifier", ticket)
-            if issuer is None or challenge is None:
+            # An executed workload waits for the issuer's confirmed CRI readback.
+            if issuer is None or issuer["readback"] is None or challenge is None:
                 return None
             with TemporaryDirectory(dir=directory) as scratch:
                 stage = Path(scratch)
@@ -133,13 +149,94 @@ class Capture:
         check(state in ("not-dispatched", "lost", "failed"), "nonterminal controller state")
         return dict(identity, status="NOT PROVEN", state=state)
 
-    def inputs(self, saved, retirement, controller, issuer, challenge):
+    def fault(self, directory, saved, retirement, identity, controller):
+        """A qualification Pod that ended unproven by design. Only its evidence comes from the
+        controller; every pin comes from the ticket, ARM, retirement and the other two roles."""
+        # A qualification fault stops the guest before exec, so it never registers a pack and
+        # the verifier holds no challenge for it. The issuer's confirmed binding and ARM select
+        # the attempt; the exported intent and launch challenge are replayed offline against it.
+        issuer = self.reader.call("read-pod-issuer", saved["ticket"])
+        if issuer is None:
+            return None
+        objects = {name: data.encode() for name, data in controller["objects"].items()}
+        pins = self.fault_pins(saved, retirement, controller["scenario"], issuer)
+        pins["objects"] = {name: digest(data) for name, data in objects.items()}
+        with TemporaryDirectory(dir=directory) as scratch:
+            stage = Path(scratch)
+            for target in (stage, directory):
+                for name, data in objects.items():
+                    immutable(target, Path("fault") / name, data)
+                immutable(target, Path("fault-pins.json"), encode(pins))
+                result = self.fault_review(target, saved, retirement, identity)
+        return result
+
+    def fault_pins(self, saved, retirement, scenario, issuer):
+        ticket, arm = saved["ticket"], saved["arm"]
+        r = ticket["request"]
+        b = issuer["binding"]
+        scope, vm = self.selection(saved, issuer)
+        check(
+            scenario == r["scenario"] != "stock"
+            and self.registry is not None
+            and (r["profile"] in self.profiles),
+            "unapproved qualification fault",
+        )
+        base = json.loads(self.profiles[r["profile"]])
+        trust = dict(base, hardware=dict(base["hardware"], vm=vm))
+        return dict(
+            scenario=scenario,
+            job=ticket["job"],
+            # The registered Pod names its node; the ticket's node object stays in "node".
+            scope=dict(scope, node=r["node"]["name"]),
+            node=self.scheduler["node"],
+            resource_group=guest_scope(self.scheduler),
+            allocation=arm,
+            retirement=retirement,
+            not_before=ticket["issued"],
+            expires=min(ticket["expires"], arm["stop_epoch"]),
+            attempt_id=b["attempt_id"],
+            container_id=b["caa"]["container_id"],
+            image_version_id=self.scheduler["gallery"][r["profile"]].lower(),
+            manifest_sha256=r["manifest_sha256"],
+            signature_artifact_sha256=self.registry["signature"],
+            registry_objects=self.registry["objects"],
+            trust=trust,
+            trust_sha384=checksum(trust),
+            files_sha384=self.pin,
+        )
+
+    def fault_review(self, directory, saved, retirement, identity):
+        raw = bounded(directory / "fault-pins.json", 2 << 20)
+        pins = json.loads(raw)
+        check(
+            pins["job"] == identity["job"]
+            and pins["allocation"] == saved["arm"]
+            and pins["retirement"] == retirement
+            and pins["scenario"] == saved["ticket"]["request"]["scenario"],
+            "fault pins belong to another job",
+        )
+        mode = observe(directory / "fault", pins)
+        # The signed key-release checkpoint is replayed offline with the approved
+        # release verifier: aks_fault.py fault fault-pins.json (plus its pin).
+        return dict(
+            identity,
+            status="FAULT",
+            scenario=pins["scenario"],
+            checkpoint=mode,
+            fault_pins_sha384=digest(raw),
+            attempt_id=pins["attempt_id"],
+            container_id=pins["container_id"],
+            signed_release="offline",
+        )
+
+    def selection(self, saved, issuer, challenge=None):
+        """The registered Pod and VM, checked against the ticket and ARM observation.
+
+        challenge is None only for a qualification fault, which ends before registration."""
         arm, ticket = saved["arm"], saved["ticket"]
         r = ticket["request"]
         b = issuer["binding"]
         vm = {k: arm[k].lower() for k in ("resource_id", "vm_id")}
-        base = json.loads(self.policy)
-        hardware = base["hardware"]
         gallery = self.scheduler["gallery"]
         scope = {
             k: r[k]
@@ -152,7 +249,7 @@ class Capture:
             vm,
             private_ip=arm["private_ip"],
             sandbox_id=arm["sandbox"],
-            image_version_id=gallery["stock"].lower(),
+            image_version_id=gallery[r["profile"]].lower(),
             size=gallery["sku"].lower(),
             location=gallery["region"].lower(),
         )
@@ -160,10 +257,23 @@ class Capture:
             b["job_id"] == ticket["job"]
             and all(b["caa"][k] == v for k, v in expected.items())
             and all(b["pod"][k] == v for k, v in scope.items())
-            and challenge["signed_intent"] == issuer["intent"]
-            and challenge["attempt_id"] == b["attempt_id"]
-            and controller["state"] == "complete"
-            and controller["guest"]["guest"]["attempt_id"] == b["attempt_id"],
+            and (
+                challenge is None
+                or challenge["signed_intent"] == issuer["intent"] and challenge["attempt_id"] == b["attempt_id"]
+            ),
+            "wrong allocation or registration",
+        )
+        return scope, vm
+
+    def inputs(self, saved, retirement, controller, issuer, challenge):
+        ticket = saved["ticket"]
+        r = ticket["request"]
+        b = issuer["binding"]
+        scope, vm = self.selection(saved, issuer, challenge)
+        base = json.loads(self.policy)
+        hardware = base["hardware"]
+        check(
+            controller["state"] == "complete" and controller["guest"]["guest"]["attempt_id"] == b["attempt_id"],
             "wrong allocation or registration",
         )
         trust = dict(base, hardware=dict(hardware, vm=vm))

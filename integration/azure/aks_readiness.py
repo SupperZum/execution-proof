@@ -4,7 +4,7 @@ import re
 
 from aks_lifecycle import instant
 from aks_identity import AUTHORITY, TOKEN_PATH
-from aks_scheduler import IMAGE, LABEL, check
+from aks_scheduler import IMAGE, LABEL, check, profiles
 from arm_identity import GALLERY_VERSION_ID, VM_RESOURCE_ID, uuid_text
 
 GALLERY_READER = "cf7c76d2-98a3-4358-a134-615aa78bf44d"
@@ -16,12 +16,28 @@ def fresh(raw, now, maximum):
     return at
 
 
-def caa_incarnation(pod, pins, name):
+def current_caa(api, pins, node):
+    """A profile switch replaces the CAA Pod. Select it by its pinned DaemonSet and worker."""
+    check(LABEL.fullmatch(pins["namespace"]) and LABEL.fullmatch(pins["daemonset"]), "CAA selection")
+    query = {
+        "labelSelector": "app.kubernetes.io/name=" + pins["daemonset"],
+        "fieldSelector": "spec.nodeName=" + node,
+        "limit": 4,
+    }
+    rows = api.request("/api/v1/namespaces/" + pins["namespace"] + "/pods", query=query)
+    check(not rows["metadata"].get("continue"), "incomplete CAA inventory")
+    # A rollout leaves two Pods for a while. Wait until exactly one remains.
+    check(len(rows["items"]) == 1, "CAA rollout in progress")
+    return rows["items"][0]
+
+
+def caa_incarnation(pod, pins, name, profile="stock"):
     meta, spec = pod["metadata"], pod["spec"]
     (owner,) = [item for item in meta.get("ownerReferences", []) if item.get("controller") is True]
+    check(profile in profiles(pins), "unapproved CAA profile")
     check(
         meta["namespace"] == pins["namespace"]
-        and meta["name"] == pins["caa_pod"]
+        and LABEL.fullmatch(meta["name"])
         and not meta.get("deletionTimestamp")
         and spec["nodeName"] == name
         and owner["kind"] == "DaemonSet"
@@ -99,7 +115,7 @@ def caa_incarnation(pod, pins, name):
         and all(env.get(k) == v for k, v in expected.items())
         and env["AZURE_CLIENT_ID"].lower() == uuid_text(pins["client"])
         and env["AZURE_TENANT_ID"].lower() == uuid_text(pins["tenant"])
-        and env["AZURE_IMAGE_ID"].lower() == pins["stock"].lower(),
+        and env["AZURE_IMAGE_ID"].lower() == pins[profile].lower(),
         "wrong CAA profile",
     )
     image = pins["image"]
@@ -120,21 +136,20 @@ def caa_incarnation(pod, pins, name):
     )
 
 
-def gallery(scope, pins, receipt, now):
-    stock, outside = (pins[k].lower() for k in ("stock", "outside"))
+def gallery(scope, pins, receipt, now, profile="stock"):
+    check(profile in profiles(pins), "unapproved Gallery profile")
+    active, outside = (pins[k].lower() for k in (profile, "outside"))
     prefix = scope.lower() + "/providers/"
     check(
-        GALLERY_VERSION_ID.fullmatch(stock)
-        and stock.startswith(prefix)
+        all(GALLERY_VERSION_ID.fullmatch(pins[k].lower()) and pins[k].lower().startswith(prefix)
+            for k in pins["assignments"])
         and GALLERY_VERSION_ID.fullmatch(outside)
         and not outside.startswith(prefix)
-        and pins["scope"].lower() == scope.lower()
-        and pins["active_profile"] == "stock"
-        and set(pins["assignments"]) == {"stock"},
+        and pins["scope"].lower() == scope.lower(),
         "unapproved Gallery scope",
     )
-    assignment = pins["assignments"]["stock"]
-    group = stock.rsplit("/versions/", 1)[0] + "/providers/microsoft.authorization/roleassignments/"
+    assignment = pins["assignments"][profile]
+    group = active.rsplit("/versions/", 1)[0] + "/providers/microsoft.authorization/roleassignments/"
     check(
         assignment["id"].lower().startswith(group)
         and assignment["principal"].lower() == uuid_text(pins["object"])
@@ -152,7 +167,7 @@ def gallery(scope, pins, receipt, now):
             identity[k].lower() == uuid_text(pins[p])
             for k, p in (("appid", "client"), ("oid", "object"), ("tid", "tenant"))
         )
-        and probe["active"].lower() == stock,
+        and probe["active"].lower() == active,
         "Gallery probe identity",
     )
     exists = receipt["outside_exists"]
@@ -163,10 +178,11 @@ def gallery(scope, pins, receipt, now):
         set(rows) == {"stock", "outside"} and len({uuid_text(r["request_id"]) for r in rows.values()}) == 2,
         "incomplete Gallery reads",
     )
+    # The CAA probe names its configured image "stock"; here it must be the ticket profile.
     yes, no = rows["stock"], rows["outside"]
     check(
         yes["http"] == 200
-        and yes["requested_id"].lower() == yes["returned_id"].lower() == stock
+        and yes["requested_id"].lower() == yes["returned_id"].lower() == active
         and yes["provisioned"] == "Succeeded"
         and yes["replication"] == yes["region_state"] == "Completed"
         and no["requested_id"].lower() == outside
@@ -234,7 +250,7 @@ def controller(scope, pins, receipt, now, *, clients=None):
 def worker_ready(api, policy, ticket, evidence, now):
     from aks_signer import KEYS
 
-    uid = ticket["request"]["uid"]
+    uid, profile = (ticket["request"][k] for k in ("uid", "profile"))
     node = policy["node"]
     expected = uid, node["uid"], node["bootID"]
     facts, probe, canary = (evidence[k] for k in ("environment", "gallery", "controller"))
@@ -242,7 +258,7 @@ def worker_ready(api, policy, ticket, evidence, now):
     check(
         all((row["pod_uid"], row["node_uid"], row["boot_id"]) == expected for row in (facts, probe))
         and canary["pod_uid"] == uid
-        and probe["profile"] == "stock"
+        and probe["profile"] == profile
         and all(
             facts[key] == "PASS"
             for key in (
@@ -258,8 +274,8 @@ def worker_ready(api, policy, ticket, evidence, now):
         "gate environment",
     )
     pins = policy["gallery"]
-    check(LABEL.fullmatch(pins["namespace"]) and LABEL.fullmatch(pins["caa_pod"]), "CAA selection")
-    pod = api.request("/api/v1/namespaces/" + pins["namespace"] + "/pods/" + pins["caa_pod"])
-    check(caa_incarnation(pod, pins, node["name"]) == probe["caa"], "CAA restarted since probe")
-    gallery(policy["scope"], pins, probe, now)
+    pod = current_caa(api, pins, node["name"])
+    # A ticket issued before a profile switch still needs a probe of the new CAA.
+    check(caa_incarnation(pod, pins, node["name"], profile) == probe["caa"], "CAA restarted since probe")
+    gallery(policy["scope"], pins, probe, now, profile)
     controller(policy["scope"], policy["controller"], canary, now, clients=policy.get("kubernetes_clients"))

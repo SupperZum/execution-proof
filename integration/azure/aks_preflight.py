@@ -19,7 +19,7 @@ from urllib.request import Request
 from aks_lifecycle import instant
 from aks_observer import iso
 from aks_programs import unit
-from aks_readiness import caa_incarnation, controller, fresh, gallery
+from aks_readiness import caa_incarnation, controller, current_caa, fresh, gallery
 from aks_scheduler import check, node_check, selected
 from arm_identity import (
     ARM,
@@ -67,13 +67,13 @@ def combine(ticket, node, collector, control, signing, *, now):
 def node_probe(observer, ticket, endpoint):
     api, policy = observer.api, observer.policy
     node_check(api, policy)
-    uid = ticket["request"]["uid"]
+    uid, profile = (ticket["request"][k] for k in ("uid", "profile"))
     selected(api, policy, ticket["request"]["name"], uid)
     pins, node = policy["gallery"], policy["node"]
 
     def incarnation():
-        pod = api.request("/api/v1/namespaces/" + pins["namespace"] + "/pods/" + pins["caa_pod"])
-        caa = caa_incarnation(pod, pins, node["name"])
+        pod = current_caa(api, pins, node["name"])
+        caa = caa_incarnation(pod, pins, node["name"], profile)
         (container,) = [row for row in pod["spec"]["containers"] if row["name"] == "caa"]
         (status,) = [row for row in pod["status"]["containerStatuses"] if row["name"] == "caa"]
         check(
@@ -108,11 +108,11 @@ def node_probe(observer, ticket, endpoint):
     proof = dict(
         **scope,
         caa=caa,
-        profile="stock",
+        profile=profile,
         probe=raw,
         outside_exists=dict(http=200, checked_utc=iso(now), returned_id=doc["id"]),
     )
-    gallery(policy["scope"], pins, proof, now)
+    gallery(policy["scope"], pins, proof, now, profile)
     check(incarnation() == (caa, start), "CAA changed while probing")
     return dict(**scope, checked_utc=iso(now), gallery=proof, caa_readback="PASS", vxlan_rollback="PASS")
 

@@ -175,6 +175,12 @@ class Reader(unittest.TestCase):
         original = deepcopy(self.replies[path.name])
         self.replies[path.name]["read-verifier"] = None
         self.assertIsNone(finish())
+        # Registered but not yet confirmed after exec: an executed workload waits.
+        self.replies[path.name] = deepcopy(original)
+        self.replies[path.name]["read-pod-issuer"] = dict(original["read-pod-issuer"], readback=None)
+        self.assertIsNone(finish())
+        self.replies[path.name] = deepcopy(original)
+        self.replies[path.name]["read-verifier"] = None
         self.replies[path.name]["read-verifier"] = self.replies[self.fixture.cases[1].name]["read-verifier"]
         with self.assertRaisesRegex(ValueError, "wrong allocation"):
             finish()

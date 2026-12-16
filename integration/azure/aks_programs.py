@@ -18,6 +18,8 @@ from aks_units import unit
 from arm_identity import readback
 
 HERE = Path(__file__).resolve().parent
+# Below the read-back channel limit after JSON escaping.
+FAULT_LIMIT = 192 << 10
 
 
 def immutable(base, relative, data):
@@ -332,7 +334,7 @@ class Programs:
             if row[1] != "complete":
                 return None
             if json.loads(row[2])["status"] == "unproven":
-                return {"state": "failed"}
+                return self.fault(cfg, out, ticket)
             proof = json.loads(bounded(out / "confirmed-stop.json", 16 << 10))
             check(proof == confirmed_stop(cfg, out, json.loads(row[2])), "unconfirmed controller stop")
             return dict(
@@ -346,13 +348,32 @@ class Programs:
 
         cfg = json.loads(bounded(self.config / "pod-issuer" / (job + ".json"), 128 << 10))
         issuer = Issuer(cfg)
+        if issuer.log.request("signed-intent") is None:
+            return None
+        row = issuer.registered()
         saved = issuer.log.request("confirmed-binding")
         if saved is None:
-            return None
+            # Confirmed only after exec. A qualification fault stops before it: the registered
+            # binding is all it has, and only the fault audit accepts it without readback.
+            return dict(binding=row["binding"], intent=row["intent"], readback=None)
         proof = json.loads(saved)
-        row = issuer.registered()
         check(proof["binding"] == row["binding"] and proof["policy"] == issuer.policy, "wrong issuer journal")
         return dict(binding=row["binding"], intent=row["intent"], readback=proof["readback"])
+
+    def fault(self, cfg, out, ticket):
+        """A qualification Pod ends unproven by design: return its public projection.
+
+        The relay log is written by the registry UID. The controller may only read it."""
+        scenario = cfg["pod"]["scenario"]
+        check(scenario == ticket["request"]["scenario"], "scenario differs from ticket")
+        if scenario == "stock":
+            return {"state": "failed"}
+        from qualification.fault_export import objects
+
+        log = self.persistent / "onb17-registry" / "service.jsonl"
+        found = objects(out, log, scenario)
+        check(sum(map(len, found.values())) <= FAULT_LIMIT, "fault evidence too large")
+        return dict(state="fault", scenario=scenario, objects={k: v.decode() for k, v in sorted(found.items())})
 
     def finish(self, ticket, arm, dispatched):
         if self.role != "controller":

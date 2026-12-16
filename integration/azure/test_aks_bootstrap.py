@@ -135,7 +135,7 @@ class Bootstrap(unittest.TestCase):
         out = p.persistent / "onb17-controller" / self.job
         out.parent.mkdir(mode=0o700)
         path = out.with_suffix(".session.sqlite")
-        cfg = {"pod": {"session_database": str(path)}}
+        cfg = {"pod": {"session_database": str(path), "scenario": "stock"}}
         self.enterContext(patch.object(p, "controller", return_value=cfg))
         self.assertFalse(self.live)
         with closing(connect(path)) as db:

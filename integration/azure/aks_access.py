@@ -163,7 +163,8 @@ def controls(policy, control_namespace, caa_service_account, *, workloads=None):
         [rule("pods", ["get", "patch"], names), rule("configmaps", ["get", "patch"], slots)],
     )
     grant(workload, "consume", [caa], [rule("configmaps", ["patch"], slots), rule("pods", ["get"], names)])
-    grant(system, "adaptor", [worker, readers[0]], [rule("pods", ["get"], [gallery["caa_pod"]])])
+    # A profile switch replaces the CAA Pod, so its name cannot be pinned in advance.
+    grant(system, "adaptor", [worker, readers[0]], [rule("pods", ["list"])])
 
     def principal(identity):
         if identity["kind"] == "User":

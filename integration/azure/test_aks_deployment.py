@@ -101,7 +101,7 @@ def prepare(test):
     runtime["metadata"]["uid"] = uid()
     daemonset_uid = uid()
     pins = node_inputs(plan, actual, tls, roles)["gallery"]
-    pins.update(daemonset_uid=daemonset_uid, caa_pod="adaptor-private")
+    pins.update(daemonset_uid=daemonset_uid)
     pod = caa_pod(pins, policy["node"]["name"])
     pod["metadata"]["uid"] = uid()
     pod["spec"] = dict(adaptor["spec"]["template"]["spec"], nodeName=policy["node"]["name"])

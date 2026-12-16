@@ -38,9 +38,8 @@ class Fault(unittest.TestCase):
             scenario="post-pull-eperm",
             container_id=cid,
             signature_artifact_sha256="2" * 64,
-            signature_payload_sha256="3" * 64,
             manifest_sha256=manifest,
-            blobs=[f.selection["config_sha256"], layer],
+            registry_objects=[manifest, "2" * 64, "3" * 64, f.selection["config_sha256"], layer],
             job="job",
             node=dict(name=b["pod"]["node"], uid=uid, bootID=f.vm["vm_id"]),
             resource_group=group,
@@ -95,8 +94,8 @@ class Fault(unittest.TestCase):
             observation(self.request, 200, encode(self.response)),
             dict(kind="registry", namespace="manifests", sha256=manifest),
             dict(kind="registry", namespace="manifests", sha256=self.pins["signature_artifact_sha256"]),
-            dict(kind="registry", namespace="blobs", sha256=self.pins["signature_payload_sha256"]),
-        ] + [dict(kind="registry", namespace="blobs", sha256=key) for key in self.pins["blobs"]]
+            dict(kind="registry", namespace="blobs", sha256="3" * 64),
+        ] + [dict(kind="registry", namespace="blobs", sha256=key) for key in (f.selection["config_sha256"], layer)]
 
     def denial(self):
         self.pins["scenario"] = "kbs-denial"
@@ -137,6 +136,18 @@ class Fault(unittest.TestCase):
         for field in ("pack", "archive-ack", "verdict", "guest-rejection"):
             with self.assertRaises(ValueError):
                 self.verify(docs={**self.docs, field: {}})
+
+    def test_pull_must_match_the_signed_registry_closure(self):
+        objects = self.pins["registry_objects"]
+        for changed in (
+            objects + ["e" * 64],
+            [o for o in objects if o != "2" * 64],
+            [o for o in objects if o != self.pins["scope"]["config_sha256"]],
+            objects[:3] + [objects[3]],
+            objects + objects[:1],
+        ):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                self.verify(pins={**self.pins, "registry_objects": changed})
 
     def test_denial_requires_matching_kbs_attempt_and_no_release_or_pull(self):
         delivery = self.rows

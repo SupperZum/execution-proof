@@ -267,6 +267,8 @@ FIXED = {
             "etc/systemd/system/onb17-kbs.service": 0o644,
             **{"etc/onb17-kbs/" + n: 0o400 for n in ("kbs.json", "private-options.json", "leaf.pem", "leaf.key")},
         },
+        # A qualification deployment may pin the denial control next to the stock policy.
+        optional={"etc/onb17-kbs/kbs-control.json": 0o400},
         user="onb17-kbs",
         start=("onb17-kbs.service",),
     ),
@@ -286,7 +288,8 @@ FIXED = {
 
 def fixed_files(kind, names):
     spec = FIXED[kind]
-    objects = set(names) - set(spec["files"])
+    optional = {name: mode for name, mode in spec.get("optional", {}).items() if name in names}
+    objects = set(names) - set(spec["files"]) - set(optional)
     if kind == "registry":
         require(
             len(objects) == 6
@@ -296,7 +299,7 @@ def fixed_files(kind, names):
         )
     else:
         require(not objects, "unexpected fixed role file")
-    return spec["files"] | {name: 0o400 for name in objects}
+    return spec["files"] | optional | {name: 0o400 for name in objects}
 
 
 def install_fixed(root, archive, kind):
@@ -305,9 +308,10 @@ def install_fixed(root, archive, kind):
     members = {}
     for member in archive:
         pattern = any(re.fullmatch(p, member.name) for p in spec.get("patterns", ()))
-        mode = 0o400 if pattern else spec["files"].get(member.name)
+        known = spec["files"] | spec.get("optional", {})
+        mode = 0o400 if pattern else known.get(member.name)
         require(
-            (member.name in spec["files"] or pattern)
+            (member.name in known or pattern)
             and member.name not in members
             and member.isfile()
             and member.mode == mode
@@ -317,7 +321,7 @@ def install_fixed(root, archive, kind):
         members[member.name] = member
     expected = fixed_files(kind, members)
     require(set(expected) == set(members), "incomplete shared VM payload")
-    for name in set(members) - set(spec["files"]):
+    for name in set(members) - set(spec["files"]) - set(spec.get("optional", {})):
         require(sha256(archive.extractfile(members[name]).read()).hexdigest() == Path(name).name, "object digest")
     sysusers = [name for name in members if name.startswith("usr/lib/sysusers.d/")]
     for name in sysusers:
@@ -365,6 +369,11 @@ def main():
         return
     require(
         (root / "etc/systemd/system/onb17-identity.socket").is_file(), "install the identity base first"
+    )
+    # The controller joins the registry group to read the relay log.
+    require(
+        opts.role != "controller" or (root / "etc/systemd/system/onb17-registry.service").is_file(),
+        "install the registry first",
     )
     with TemporaryFile(dir="/var/tmp") as raw:
         ingest(sys.stdin.buffer, raw, opts.sha384)

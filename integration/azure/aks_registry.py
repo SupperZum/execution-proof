@@ -27,7 +27,9 @@ args = parser.parse_args()
 KBS_HOST, KBS_PORT = args.kbs.rsplit(":", 1)
 if not re.fullmatch(r"(10|127)\.[0-9.]+", args.listen) or KBS_HOST != "127.0.0.1":
     parser.error("registry and KBS stay on private addresses of this VM")
-os.umask(0o077)
+# The controller reads the relay log through the registry group for fault evidence
+# (StateDirectoryMode=0750, unit UMask=0027): the log is group-readable, never world-readable.
+os.umask(0o027)
 log_lock = Lock()
 KEY_RELEASE = "/kbs/launch/azure-snp/v1/key-release"
 limit = 128 << 10
@@ -36,6 +38,18 @@ limit = 128 << 10
 def log(row):
     with log_lock, args.log.open("a") as stream:
         stream.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+
+def kbs_row(request, status, payload):
+    """Public digests only, never the request, token, JWE or response body."""
+    from qualification.release_log import observation
+
+    if status in (200, 403):
+        try:
+            return observation(request, status, payload)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return {"kind": "kbs", "status": status, "response_bytes": len(payload)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -84,7 +98,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = backend.read(limit + 1)
                 if len(payload) > limit:
                     return self.respond(502)
-                log({"kind": "kbs", "status": backend.status, "response_bytes": len(payload)})
+                log(kbs_row(request, backend.status, payload))
                 self.respond(backend.status, payload, (("Content-Type", "application/json"),))
         except (OSError, http.client.HTTPException):
             return self.respond(502)

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from aks_queue import checksum
-from aks_scheduler import GROUP, IMAGE, LABEL, check, guest_scope
+from aks_scheduler import GROUP, IMAGE, LABEL, check, guest_scope, profiles
 from aks_identity import AUTHORITY, TOKEN_PATH
 from arm_identity import GALLERY_VERSION_ID, uuid_text
 from caa_binding import PRIVATE_V4
@@ -129,14 +129,13 @@ def resources(deployment):
     vm_group = guest_scope(deployment).split("/")[-1]
     for key in ("uid", "bootID"):
         uuid_text(node[key])
-    stock, outside = (pins[k].lower() for k in ("stock", "outside"))
+    approved = [pins[k].lower() for k in sorted(profiles(pins))]
+    outside = pins["outside"].lower()
     check(
-        GALLERY_VERSION_ID.fullmatch(stock)
+        all(GALLERY_VERSION_ID.fullmatch(v) and v.startswith(scope.lower() + "/") for v in approved)
         and GALLERY_VERSION_ID.fullmatch(outside)
-        and stock.startswith(scope.lower() + "/")
         and not outside.startswith(scope.lower() + "/")
         and outside.split("/")[2] == subscription
-        and pins["active_profile"] == "stock"
         and pins["sku"] == "Standard_DC2as_v5",
         "unapproved stock or control image",
     )
@@ -203,7 +202,7 @@ def resources(deployment):
         AZURE_TENANT_ID=uuid_text(pins["tenant"]),
         AZURE_SUBSCRIPTION_ID=subscription,
         AZURE_RESOURCE_GROUP=vm_group,
-        AZURE_IMAGE_ID=pins["stock"],
+        AZURE_IMAGE_ID=pins[pins["active_profile"]],
         AZURE_SNP_OUTSIDE_IMAGE_ID=pins["outside"],
         AZURE_SUBNET_ID=subnet,
         AZURE_REGION=pins["region"],
